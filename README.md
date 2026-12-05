@@ -1,10 +1,16 @@
 # MotionEdit
 
+[![Tests](https://github.com/Aikawa-ai/MotionEdit/actions/workflows/test.yml/badge.svg)](https://github.com/Aikawa-ai/MotionEdit/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776ab.svg)](pyproject.toml)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4.svg)](#requirements)
+[![UI Languages](https://img.shields.io/badge/UI-EN%20%7C%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-10b981.svg)](#key-features)
+
 **Non-destructive FBX motion editor with a FilmCraft / Premiere-style NLE timeline, dual Source/Program 3D monitors, SOMA character preview, and optional local AI inbetweening via MotionBricks.**
 
-[日本語版 README (Japanese)](README.ja.md)
+**English** | [日本語 (Japanese)](README.ja.md) | [简体中文 (Chinese)](README.zh.md)
 
-![MotionEdit Dual Monitor Workspace](docs/images/dual_monitor.png)
+![MotionEdit Dual Monitor Workspace](docs/images/dual_monitor_en.png)
 
 MotionEdit edits **only the animation curves** inside binary FBX 7.4 files. Meshes, skeletons, skin weights, and materials are preserved byte-for-byte — so you can cut, splice, blend, loop, reposition, and rotate 3D character motions in seconds without launching heavy DCC tools or breaking rigs on re-export.
 
@@ -28,12 +34,12 @@ MotionEdit edits **only the animation curves** inside binary FBX 7.4 files. Mesh
 - **Dedicated Source Monitor**: Preview assets independently with SOMA 3D view, set **In / Out points (`I` / `O`)**, place **source markers (`M` / `◆`)** that carry over as clip markers on the timeline, and insert via `,` or header drag.
 
 ### 3. Clip 3D Transform Inspector & Motion Tools
-![MotionEdit Clip Transform Inspector](docs/images/clip_transform.png)
+![MotionEdit Clip Transform Inspector](docs/images/clip_transform_en.png)
 
 - **Clip Properties**: Per-clip **Position (`X / Y / Z` in meters)** and **Rotation (`X / Y / Z` in degrees)** with color-coded scrubbable axis fields, quick `-90° / +90° / 180°` yaw buttons, and reset — all synced with Undo/Redo, `.meproj` project files, and FBX export.
 - **Crossfade Blending & Root Alignment**: Quaternion SLERP blending (`smoothstep` / `linear`), root horizontal/yaw alignment (`position`, `position+yaw`, `none`), and automatic hip-height scaling.
 - **Looping & Take Naming**: One-click seamless looping (`inplace` / `travel` / `travel+yaw`) and optional automatic AnimationStack/Take renaming to match output filenames (ideal for Unity).
-- **Multi-Language UI**: Live language switching between **Japanese / English / Simplified Chinese** via **View → Language** (no restart required).
+- **Multi-Language UI**: Live language switching between **English / Japanese / Simplified Chinese** via **View → Language** (no restart required).
 
 ### 4. Optional Local AI Integration ([MotionBricks](https://github.com/NVlabs/MotionBricks) / SOMA)
 MotionEdit works standalone with **only `numpy` and `PySide6`**. If you also have a local MotionBricks environment and an NVIDIA GPU:
@@ -83,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 ### Configuring MotionBricks (Optional)
 Point MotionEdit to your local MotionBricks directory either via:
 - Environment variable: `MOTIONEDIT_MB_ROOT=C:\path\to\MotionBricks`
-- GUI menu: **生成 (Generate) → MotionBricks の場所…**
+- GUI menu: **Generate → MotionBricks Location…**
 
 Caches and working files are stored exclusively under `%LOCALAPPDATA%\MotionEdit\mb\`.
 
@@ -94,9 +100,11 @@ Caches and working files are stored exclusively under `%LOCALAPPDATA%\MotionEdit
 ```powershell
 python -m motionedit info input.fbx [--json] [--bones]
 python -m motionedit cut input.fbx out.fbx --start 10 --end 80
-python -m motionedit concat a.fbx b.fbx c.fbx -o out.fbx --blend 10,5 --align position --range 0:60 --range 5:
+python -m motionedit concat a.fbx b.fbx c.fbx -o out.fbx `
+  --blend 10,5 --align position --range 0:60 --range 5:
 python -m motionedit loop walk.fbx walk_loop.fbx --blend 10 --root inplace
-python -m motionedit render project.meproj -o out.fbx [--generate] [--allow-placeholder] [--overwrite]
+python -m motionedit render project.meproj -o out.fbx `
+  [--generate] [--allow-placeholder] [--overwrite]
 python -m motionedit mbcheck [--engine]
 ```
 
@@ -117,7 +125,7 @@ python -m motionedit mbcheck [--engine]
 
 ---
 
-## Running Tests
+## Running Tests (PowerShell)
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"

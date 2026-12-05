@@ -1,8 +1,14 @@
 # MotionEdit
 
+[![Tests](https://github.com/Aikawa-ai/MotionEdit/actions/workflows/test.yml/badge.svg)](https://github.com/Aikawa-ai/MotionEdit/actions/workflows/test.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776ab.svg)](pyproject.toml)
+[![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078d4.svg)](#必要なもの)
+[![UI Languages](https://img.shields.io/badge/UI-EN%20%7C%20%E6%97%A5%E6%9C%AC%E8%AA%9E%20%7C%20%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-10b981.svg)](#主な機能)
+
 **FilmCraft / Premiere 風の NLE タイムライン、2 画面（ソース／プログラム）モニター、SOMA 3D キャラクター表示、ローカル AI すき間生成（MotionBricks 連携）を備えた非破壊 FBX モーションエディタ。**
 
-[English README](README.md)
+[English](README.md) | **日本語** | [简体中文](README.zh.md)
 
 ![MotionEdit 2 画面ワークスペース](docs/images/dual_monitor.png)
 
@@ -90,9 +96,11 @@ powershell -ExecutionPolicy Bypass -File tools\make_shortcut.ps1
 ```powershell
 python -m motionedit info in.fbx [--json] [--bones]
 python -m motionedit cut in.fbx out.fbx --start 10 --end 80
-python -m motionedit concat a.fbx b.fbx c.fbx -o out.fbx --blend 10,5 --align position --range 0:60 --range 5:
+python -m motionedit concat a.fbx b.fbx c.fbx -o out.fbx `
+  --blend 10,5 --align position --range 0:60 --range 5:
 python -m motionedit loop walk.fbx walk_loop.fbx --blend 10 --root inplace
-python -m motionedit render edit.meproj -o out.fbx [--generate] [--allow-placeholder] [--overwrite]
+python -m motionedit render edit.meproj -o out.fbx `
+  [--generate] [--allow-placeholder] [--overwrite]
 python -m motionedit mbcheck [--engine]
 ```
 
@@ -110,7 +118,7 @@ python -m motionedit mbcheck [--engine]
 
 ---
 
-## テスト
+## テスト (PowerShell)
 
 ```powershell
 $env:PYTHONIOENCODING="utf-8"

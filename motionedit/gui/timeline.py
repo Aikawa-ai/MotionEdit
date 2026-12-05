@@ -280,7 +280,8 @@ class TimelineWidget(QWidget):
             p.setFont(badge_font)
             fm = p.fontMetrics()
             pill_rects: list[tuple[QRectF, str, QColor]] = []
-            for kind, f_val, label in (("start", s, "◀ 開始"), ("end", e, "終了 ▶")):
+            from .i18n import t
+            for kind, f_val, label in (("start", s, f"◀ {t('tl.in_tag')}"), ("end", e, f"{t('tl.out_tag')} ▶")):
                 hx = self._x(f_val)
                 active = self._drag == kind or self._hover_handle == kind
                 hcol = _HANDLE_HOVER if active else _HANDLE_COLOR

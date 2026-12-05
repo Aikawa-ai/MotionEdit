@@ -114,6 +114,7 @@ class SourceMonitor(QFrame):
 
         badge = QLabel("ソース")
         badge.setObjectName("sourceBadge")
+        self._badge_label = badge
         self.title_label = _ElidedTitle()
         self.range_badge = QLabel("")
         self.range_badge.setObjectName("sourceRangeBadge")
@@ -418,3 +419,11 @@ class SourceMonitor(QFrame):
         for w in (self.prev_btn, self.play_btn, self.next_btn, self.in_btn, self.out_btn,
                   self.reset_btn, self.marker_btn, self.insert_btn):
             w.setEnabled(on)
+
+    def retranslate_ui(self) -> None:
+        from .i18n import t
+        self._badge_label.setText(t("mon.source_badge"))
+        if not self.path:
+            self.title_label.setText(t("mon.no_media"))
+        self.drag_hint.setText(t("mon.drag_hint"))
+        self.insert_btn.setText(t("mon.insert"))

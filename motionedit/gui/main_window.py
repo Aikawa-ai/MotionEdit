@@ -13,7 +13,7 @@ import traceback
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import QElapsedTimer, QEvent, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QAction, QFont, QKeySequence, QShortcut, QUndoCommand, QUndoStack
+from PySide6.QtGui import QAction, QActionGroup, QFont, QKeySequence, QShortcut, QUndoCommand, QUndoStack
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox,
                                QComboBox, QDockWidget, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
                                QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QScrollBar, QSpinBox,
@@ -24,6 +24,7 @@ from ..core import sequence as sq
 from ..core.errors import MotionEditError
 from ..core.motion import MotionClip, load_clip
 from ..core.ops import ALIGN_MODES, check_compatible
+from . import i18n
 from .bone_tree import BoneTree
 from .clip_inspector import ClipInspector
 from .export_worker import ExportWorker
@@ -221,6 +222,8 @@ class MainWindow(QMainWindow, GapMixin):
         p_badge.setObjectName("programBadge")
         p_title = QLabel("シーケンス結果")
         p_title.setObjectName("sourceTitle")
+        self._prog_badge = p_badge
+        self._prog_title = p_title
         ph_lay.addWidget(p_badge)
         ph_lay.addWidget(p_title)
         ph_lay.addStretch(1)
@@ -386,6 +389,11 @@ class MainWindow(QMainWindow, GapMixin):
         d_info = self._dock("情報", self.info, Qt.RightDockWidgetArea, obj_name="ファイル情報")
         self.tabifyDockWidget(d_finish, d_info)
         d_finish.raise_()
+        self._docks = {
+            "bin": d_bin, "seq": d_seq, "bones": d_bones,
+            "joint": d_joint, "clip": d_clip, "finish": d_finish, "info": d_info,
+        }
+        self._finish_form = ff
         self.resizeDocks([d_bin], [250], Qt.Horizontal)
         self.resizeDocks([d_joint], [274], Qt.Horizontal)
         self.resizeDocks([d_joint, d_finish], [460, 250], Qt.Vertical)
@@ -514,6 +522,11 @@ class MainWindow(QMainWindow, GapMixin):
         for tb in self.findChildren(QTabBar):
             tb.setElideMode(Qt.ElideNone)
             tb.setUsesScrollButtons(False)
+        self._refresh_clip_box()
+        self.timeline.update()
+        self.source_monitor.timeline.update()
+        saved_lang = str(self.settings.value("ui/language", "ja"))
+        self.set_language(saved_lang, save=False)
         self._apply_spec(self.spec)
 
     # ---------------------------------------------------------------- 組み立て
@@ -549,22 +562,30 @@ class MainWindow(QMainWindow, GapMixin):
         return a
 
     def _menus(self) -> None:
+        self._tr_actions: list[tuple[QAction, str]] = []
+
+        def _reg(act: QAction, key: str) -> QAction:
+            self._tr_actions.append((act, key))
+            return act
+
         m = self.menuBar().addMenu("ファイル(&F)")
-        self._action(m, "開く…(FBX / プロジェクト)", QKeySequence.Open, self.open_new_dialog)
-        self._action(m, "クリップを追加…", "Ctrl+Shift+O", self.open_dialog)
-        self._action(m, "メディアビンへ素材を追加…", "Ctrl+I", self.import_to_bin_dialog)
-        self.act_retarget = self._action(m, "RGB MoCap を SOMA に変換してビンへ追加…", None, self.retarget_to_bin_dialog)
+        self._menu_file = m
+        _reg(self._action(m, "開く…(FBX / プロジェクト)", QKeySequence.Open, self.open_new_dialog), "act.open")
+        _reg(self._action(m, "クリップを追加…", "Ctrl+Shift+O", self.open_dialog), "act.add_clip")
+        _reg(self._action(m, "メディアビンへ素材を追加…", "Ctrl+I", self.import_to_bin_dialog), "act.import_bin")
+        self.act_retarget = _reg(self._action(m, "RGB MoCap を SOMA に変換してビンへ追加…", None, self.retarget_to_bin_dialog), "act.retarget_bin")
         m.addSeparator()
-        self._action(m, "プロジェクトを保存", QKeySequence(QKeySequence.Save), self.save_project_dialog)
-        self._action(m, "名前を付けてプロジェクトを保存…", "Ctrl+Shift+S", lambda: self.save_project_dialog(True))
-        self._action(m, "使っていない生成結果を削除…", None, self.prune_generated)
+        _reg(self._action(m, "プロジェクトを保存", QKeySequence(QKeySequence.Save), self.save_project_dialog), "act.save_proj")
+        _reg(self._action(m, "名前を付けてプロジェクトを保存…", "Ctrl+Shift+S", lambda: self.save_project_dialog(True)), "act.save_proj_as")
+        _reg(self._action(m, "使っていない生成結果を削除…", None, self.prune_generated), "act.prune_gen")
         m.addSeparator()
-        self._action(m, "書き出し(FBX)…", "Ctrl+E", self.export_dialog)
+        _reg(self._action(m, "書き出し(FBX)…", "Ctrl+E", self.export_dialog), "act.export")
         m.addSeparator()
-        a = QAction("終了", self)
+        a = _reg(QAction("終了", self), "act.quit")
         a.triggered.connect(self.close)
         m.addAction(a)
         e = self.menuBar().addMenu("編集(&E)")
+        self._menu_edit = e
         ua = self.undo_stack.createUndoAction(self, "元に戻す")
         ua.setShortcut(QKeySequence.Undo)
         ra = self.undo_stack.createRedoAction(self, "やり直し")
@@ -575,68 +596,166 @@ class MainWindow(QMainWindow, GapMixin):
         self.addAction(ra)
         e.addSeparator()
         self.act = {}
-        self.act["split"] = self._action(e, "再生位置で分割", "Ctrl+K", self.split_at_playhead)
-        self.act["delete"] = self._action(e, "削除(後ろを詰める)", ["Delete", "Backspace"], self.delete_selected, True)
-        self.act["delete_gap"] = self._action(e, "削除(すき間を残す)", "Shift+Delete", self.delete_leave_gap, True)
-        self.act["select_all"] = self._action(e, "すべて選択", "Ctrl+A", self.select_all, True)
-        self.act["copy"] = self._action(e, "コピー", "Ctrl+C", self.copy_selected, True)
-        self.act["cut"] = self._action(e, "切り取り", "Ctrl+X", self.cut_selected, True)
-        self.act["paste"] = self._action(e, "貼り付け", "Ctrl+V", self.paste, True)
-        self.act["dup"] = self._action(e, "複製", "Ctrl+D", self.duplicate_selected)
+        self.act["split"] = _reg(self._action(e, "再生位置で分割", "Ctrl+K", self.split_at_playhead), "act.split")
+        self.act["delete"] = _reg(self._action(e, "削除(後ろを詰める)", ["Delete", "Backspace"], self.delete_selected, True), "act.delete")
+        self.act["delete_gap"] = _reg(self._action(e, "削除(すき間を残す)", "Shift+Delete", self.delete_leave_gap, True), "act.delete_gap")
+        self.act["select_all"] = _reg(self._action(e, "すべて選択", "Ctrl+A", self.select_all, True), "act.select_all")
+        self.act["copy"] = _reg(self._action(e, "コピー", "Ctrl+C", self.copy_selected, True), "act.copy")
+        self.act["cut"] = _reg(self._action(e, "切り取り", "Ctrl+X", self.cut_selected, True), "act.cut")
+        self.act["paste"] = _reg(self._action(e, "貼り付け", "Ctrl+V", self.paste, True), "act.paste")
+        self.act["dup"] = _reg(self._action(e, "複製", "Ctrl+D", self.duplicate_selected), "act.dup")
         e.addSeparator()
-        self.act["tool_select"] = self._action(e, "選択ツール", "V", lambda: self.set_tool("select"), True)
-        self.act["tool_razor"] = self._action(e, "レーザーツール", "C", lambda: self.set_tool("razor"), True)
-        self.act["tool_slip"] = self._action(e, "スリップツール", "Y", lambda: self.set_tool("slip"), True)
-        self.act["tool_roll"] = self._action(e, "ロールツール", "N", lambda: self.set_tool("roll"), True)
-        self.act["tool_slide"] = self._action(e, "すき間配置ツール", "G", lambda: self.set_tool("slide"), True)
+        self.act["tool_select"] = _reg(self._action(e, "選択ツール", "V", lambda: self.set_tool("select"), True), "act.tool_select")
+        self.act["tool_razor"] = _reg(self._action(e, "レーザーツール", "C", lambda: self.set_tool("razor"), True), "act.tool_razor")
+        self.act["tool_slip"] = _reg(self._action(e, "スリップツール", "Y", lambda: self.set_tool("slip"), True), "act.tool_slip")
+        self.act["tool_roll"] = _reg(self._action(e, "ロールツール", "N", lambda: self.set_tool("roll"), True), "act.tool_roll")
+        self.act["tool_slide"] = _reg(self._action(e, "すき間配置ツール", "G", lambda: self.set_tool("slide"), True), "act.tool_slide")
         e.addSeparator()
-        self.act["shuttle_rev"] = self._action(e, "逆再生 / 逆倍速", "J", lambda: self.shuttle(-1), True)
-        self.act["shuttle_stop"] = self._action(e, "停止", "K", self.stop, True)
-        self.act["shuttle_fwd"] = self._action(e, "再生 / 倍速", "L", lambda: self.shuttle(1), True)
+        self.act["shuttle_rev"] = _reg(self._action(e, "逆再生 / 逆倍速", "J", lambda: self.shuttle(-1), True), "act.shuttle_rev")
+        self.act["shuttle_stop"] = _reg(self._action(e, "停止", "K", self.stop, True), "act.shuttle_stop")
+        self.act["shuttle_fwd"] = _reg(self._action(e, "再生 / 倍速", "L", lambda: self.shuttle(1), True), "act.shuttle_fwd")
         e.addSeparator()
-        self.act["mark_in"] = self._action(e, "ソース In 点を設定", "I", self.mark_in, True)
-        self.act["mark_out"] = self._action(e, "ソース Out 点を設定", "O", self.mark_out, True)
-        self.act["bin_insert"] = self._action(e, "ソースをタイムラインへ挿入", ",", self.insert_preview_to_timeline, True)
+        self.act["mark_in"] = _reg(self._action(e, "ソース In 点を設定", "I", self.mark_in, True), "act.mark_in")
+        self.act["mark_out"] = _reg(self._action(e, "ソース Out 点を設定", "O", self.mark_out, True), "act.mark_out")
+        self.act["bin_insert"] = _reg(self._action(e, "ソースをタイムラインへ挿入", ",", self.insert_preview_to_timeline, True), "act.bin_insert")
         e.addSeparator()
-        self.act["trim_start"] = self._action(e, "先頭を再生位置まで詰める", "Q", lambda: self.trim_to_playhead("start"), True)
-        self.act["trim_end"] = self._action(e, "末尾を再生位置まで詰める", "W", lambda: self.trim_to_playhead("end"), True)
-        self.act["move_left"] = self._action(e, "1 つ前へ", "Alt+Left", lambda: self.move_selected(-1))
-        self.act["move_right"] = self._action(e, "1 つ後ろへ", "Alt+Right", lambda: self.move_selected(1))
+        self.act["trim_start"] = _reg(self._action(e, "先頭を再生位置まで詰める", "Q", lambda: self.trim_to_playhead("start"), True), "act.trim_start")
+        self.act["trim_end"] = _reg(self._action(e, "末尾を再生位置まで詰める", "W", lambda: self.trim_to_playhead("end"), True), "act.trim_end")
+        self.act["move_left"] = _reg(self._action(e, "1 つ前へ", "Alt+Left", lambda: self.move_selected(-1)), "act.move_left")
+        self.act["move_right"] = _reg(self._action(e, "1 つ後ろへ", "Alt+Right", lambda: self.move_selected(1)), "act.move_right")
         e.addSeparator()
-        self.act["snap"] = self._action(e, "スナップ", "S", self.toggle_snap, True)
+        self.act["snap"] = _reg(self._action(e, "スナップ", "S", self.toggle_snap, True), "act.snap")
         self.act["snap"].setCheckable(True)
         self.act["snap"].setChecked(True)
-        self.act["marker"] = self._action(e, "マーカーを追加 / 削除", "M", self.toggle_marker, True)
+        self.act["marker"] = _reg(self._action(e, "マーカーを追加 / 削除", "M", self.toggle_marker, True), "act.marker")
         v = self.menuBar().addMenu("表示(&V)")
-        self.act["source_monitor"] = QAction("ソースモニターを表示", self)
+        self._menu_view = v
+        self.act["source_monitor"] = _reg(QAction("ソースモニターを表示", self), "act.source_monitor")
         self.act["source_monitor"].setCheckable(True)
         self.act["source_monitor"].setChecked(False)
         self.act["source_monitor"].toggled.connect(self.set_source_monitor_visible)
         v.addAction(self.act["source_monitor"])
         v.addSeparator()
-        a = QAction("3D ビューの全体を表示 (F)", self)
+        a = _reg(QAction("3D ビューの全体を表示 (F)", self), "act.frame_all")
         a.triggered.connect(self.view.frame_all)
         v.addAction(a)
         dm_menu = v.addMenu("3D 表示モード")
+        self._menu_display = dm_menu
         for dk in DISPLAY_MODES:
-            self._action(dm_menu, _DISPLAY_LABEL[dk], None, lambda m=dk: self.set_display_mode(m))
+            _reg(self._action(dm_menu, _DISPLAY_LABEL[dk], None, lambda m=dk: self.set_display_mode(m)), f"disp.{dk}")
+        lang_menu = v.addMenu("言語 / Language")
+        self._menu_lang = lang_menu
+        self._lang_group = QActionGroup(self)
+        self._lang_group.setExclusive(True)
+        self.lang_actions: dict[str, QAction] = {}
+        for code in i18n.LANGS:
+            la = QAction(i18n.LANG_NAMES[code], self)
+            la.setCheckable(True)
+            la.setChecked(code == i18n.get_lang())
+            la.triggered.connect(lambda _c=False, lc=code: self.set_language(lc))
+            self._lang_group.addAction(la)
+            lang_menu.addAction(la)
+            self.lang_actions[code] = la
         v.addSeparator()
-        self._action(v, "タイムラインの全体", "\\", self.seq_timeline.fit, True)
-        self._action(v, "ズームイン", ["+", "="], lambda: self.seq_timeline.zoom(1), True)
-        self._action(v, "ズームアウト", "-", lambda: self.seq_timeline.zoom(-1), True)
+        _reg(self._action(v, "タイムラインの全体", "\\", self.seq_timeline.fit, True), "act.fit_tl")
+        _reg(self._action(v, "ズームイン", ["+", "="], lambda: self.seq_timeline.zoom(1), True), "act.zoom_in")
+        _reg(self._action(v, "ズームアウト", "-", lambda: self.seq_timeline.zoom(-1), True), "act.zoom_out")
         v.addSeparator()
-        self._action(v, "前の編集点", "Up", lambda: self.goto_edit_point(-1), True)
-        self._action(v, "次の編集点", "Down", lambda: self.goto_edit_point(1), True)
-        self._action(v, "10 フレーム戻る", "Shift+Left", lambda: self.step(-10))
-        self._action(v, "10 フレーム進む", "Shift+Right", lambda: self.step(10))
+        _reg(self._action(v, "前の編集点", "Up", lambda: self.goto_edit_point(-1), True), "act.prev_edit")
+        _reg(self._action(v, "次の編集点", "Down", lambda: self.goto_edit_point(1), True), "act.next_edit")
+        _reg(self._action(v, "10 フレーム戻る", "Shift+Left", lambda: self.step(-10)), "act.step_back")
+        _reg(self._action(v, "10 フレーム進む", "Shift+Right", lambda: self.step(10)), "act.step_fwd")
         v.addSeparator()
-        self._action(v, "選んだブロックの素材を表示", ["Return", "Enter"], lambda: self.show_source(self._sel_index()), True)
-        self._action(v, "結果を表示 / 選択を外す", "Escape", self.escape)
+        _reg(self._action(v, "選んだブロックの素材を表示", ["Return", "Enter"], lambda: self.show_source(self._sel_index()), True), "act.show_source")
+        _reg(self._action(v, "結果を表示 / 選択を外す", "Escape", self.escape), "act.escape")
         self._gap_menu()
         h = self.menuBar().addMenu("ヘルプ(&H)")
-        a = QAction("使い方", self)
+        self._menu_help = h
+        a = _reg(QAction("使い方", self), "act.usage")
         a.triggered.connect(self._help)
         h.addAction(a)
+
+    def set_language(self, lang: str, *, save: bool = True) -> None:
+        code = i18n.set_lang(lang)
+        if save:
+            self.settings.setValue("ui/language", code)
+        for lc, act in getattr(self, "lang_actions", {}).items():
+            act.blockSignals(True)
+            act.setChecked(lc == code)
+            act.blockSignals(False)
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        t = i18n.t
+        self._menu_file.setTitle(t("menu.file"))
+        self._menu_edit.setTitle(t("menu.edit"))
+        self._menu_view.setTitle(t("menu.view"))
+        for act in self.menuBar().actions():
+            m = act.menu()
+            if m is not None and m not in (self._menu_file, self._menu_edit, self._menu_view, self._menu_help):
+                m.setTitle(t("menu.gen"))
+        self._menu_help.setTitle(t("menu.help"))
+        self._menu_display.setTitle(t("menu.display_mode"))
+        self._menu_lang.setTitle(t("menu.language"))
+        for act, key in self._tr_actions:
+            act.setText(t(key))
+        for dk, dock in self._docks.items():
+            dock.setWindowTitle(t(f"dock.{dk}"))
+        self._prog_badge.setText(t("mon.program_badge"))
+        self._prog_title.setText(t("mon.program_title"))
+        self.transport_bar.retranslate_ui()
+        self.source_monitor.retranslate_ui()
+        self.media_bin.retranslate_ui()
+        self.seq.retranslate_ui()
+        self.gap_panel.retranslate_ui()
+        self.clip_inspector.retranslate_ui()
+        self.bones.setHeaderLabels([t("bone.name"), "T", "R", "S"])
+        # つなぎ目・仕上げフォームのラベルと選択肢
+        for w, key in (
+            (self.joint_combo, "joint.joint"),
+            (self.blend_spin, "joint.blend"),
+            (self.easing_combo, "joint.easing"),
+            (self.root_combo, "joint.root"),
+        ):
+            lab = self._joint_form.labelForField(w)
+            if lab is not None:
+                lab.setText(t(key))
+        # 位置合わせの行ラベル
+        for row in range(self._joint_form.rowCount()):
+            it_f = self._joint_form.itemAt(row, QFormLayout.FieldRole)
+            it_l = self._joint_form.itemAt(row, QFormLayout.LabelRole)
+            if it_f and it_l and it_f.widget() and it_f.widget().layout() and it_f.widget().findChildren(QRadioButton):
+                it_l.widget().setText(t("joint.align"))
+        align_keys = {"position": "joint.align_pos", "position+yaw": "joint.align_pos_yaw", "none": "joint.align_none"}
+        for rb in self.align_group.buttons():
+            mode = rb.property("mode")
+            if mode in align_keys:
+                rb.setText(t(align_keys[mode]))
+        self.easing_combo.blockSignals(True)
+        for i, key in enumerate(("joint.easing_smooth", "joint.easing_linear")):
+            if i < self.easing_combo.count():
+                self.easing_combo.setItemText(i, t(key))
+        self.easing_combo.blockSignals(False)
+        if self.root_combo.count() > 0 and self.root_combo.itemData(0) is None:
+            self.root_combo.setItemText(0, t("joint.auto"))
+        self.loop_enable.setText(t("fin.loop_enable"))
+        self.hip_chk.setText(t("fin.hip_height"))
+        self.take_chk.setText(t("fin.rename_takes"))
+        for w, key in ((self.loop_blend_spin, "fin.blend"), (self.loop_root_combo, "fin.root")):
+            lab = self._finish_form.labelForField(w)
+            if lab is not None:
+                lab.setText(t(key))
+        self.loop_root_combo.blockSignals(True)
+        for i, key in enumerate(("fin.loop_inplace", "fin.loop_travel", "fin.loop_travel_yaw")):
+            if i < self.loop_root_combo.count():
+                self.loop_root_combo.setItemText(i, t(key))
+        self.loop_root_combo.blockSignals(False)
+        for tb in self.findChildren(QTabBar):
+            tb.setElideMode(Qt.ElideNone)
+            tb.setUsesScrollButtons(False)
+        self._refresh_clip_box()
+        self.timeline.update()
+        self.source_monitor.timeline.update()
 
     def _typing(self) -> bool:
         fw = QApplication.focusWidget()
@@ -953,14 +1072,13 @@ class MainWindow(QMainWindow, GapMixin):
                 names += f"\n…ほか {len(non_soma_ps) - 6} 件"
             box = QMessageBox(
                 QMessageBox.Question,
-                "SOMA 骨格への変換",
-                f"SOMA 骨格ではない FBX が {len(non_soma_ps)} 件含まれています:\n{names}\n\n"
-                "MotionBricks のエンジンで SOMA 骨格に変換して読み込みますか?",
+                i18n.t("drop.soma_title"),
+                i18n.t("drop.soma_msg", n=len(non_soma_ps), names=names),
                 parent=self,
             )
-            btn_conv = box.addButton("SOMA に変換して読み込む", QMessageBox.AcceptRole)
-            btn_keep = box.addButton("そのまま読み込む", QMessageBox.ActionRole)
-            box.addButton("キャンセル", QMessageBox.RejectRole)
+            btn_conv = box.addButton(i18n.t("drop.btn_convert"), QMessageBox.AcceptRole)
+            btn_keep = box.addButton(i18n.t("drop.btn_keep"), QMessageBox.ActionRole)
+            box.addButton(i18n.t("drop.btn_cancel"), QMessageBox.RejectRole)
             box.setDefaultButton(btn_conv)
             box.exec()
             clicked = box.clickedButton()

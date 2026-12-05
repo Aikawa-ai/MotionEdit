@@ -139,20 +139,22 @@ class SequencePanel(QWidget):
         btns = QHBoxLayout()
         btns.setContentsMargins(0, 0, 0, 0)
         btns.setSpacing(5)
-        for label, slot, obj, width in (
-            ("＋ 追加", self.addRequested.emit, None, None),
-            ("↑", lambda: self._move(-1), None, 32),
-            ("↓", lambda: self._move(1), None, 32),
-            ("削除", self._remove, "dangerButton", None),
+        self.add_btn = QPushButton("＋ 追加")
+        self.up_btn = QPushButton("↑")
+        self.down_btn = QPushButton("↓")
+        self.rem_btn = QPushButton("削除")
+        self.rem_btn.setObjectName("dangerButton")
+        for b, slot, width, stretch in (
+            (self.add_btn, self.addRequested.emit, None, 1),
+            (self.up_btn, lambda: self._move(-1), 32, 0),
+            (self.down_btn, lambda: self._move(1), 32, 0),
+            (self.rem_btn, self._remove, None, 0),
         ):
-            b = QPushButton(label)
             b.setMinimumHeight(28)
-            if obj:
-                b.setObjectName(obj)
             if width:
                 b.setFixedWidth(width)
             b.clicked.connect(slot)
-            btns.addWidget(b, 1 if width is None and obj is None else 0)
+            btns.addWidget(b, stretch)
 
         self.result_btn = QPushButton("結果を表示")
         self.result_btn.setMinimumHeight(28)
@@ -195,3 +197,9 @@ class SequencePanel(QWidget):
         r = self.list.currentRow()
         if r >= 0:
             self.moveRequested.emit(r, d)
+
+    def retranslate_ui(self) -> None:
+        from .i18n import t
+        self.add_btn.setText(t("seq.add"))
+        self.rem_btn.setText(t("seq.remove"))
+        self.result_btn.setText(t("seq.show_result"))

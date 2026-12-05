@@ -175,6 +175,10 @@ class _PropSection(QFrame):
         root.addLayout(hdr)
         root.addWidget(self._body)
 
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self._toggle_btn.setText(f"{'▾' if self._expanded else '▸'}  {self._title}")
+
     def _toggle(self) -> None:
         self._expanded = not self._expanded
         self._body.setVisible(self._expanded)
@@ -199,6 +203,7 @@ class ClipInspector(QWidget):
         self.clip_source_btn.setMinimumHeight(24)
 
         sec_info = _PropSection("クリップ")
+        self._sec_info = sec_info
         sec_info.body_layout.addWidget(self.clip_file)
         info_row = QHBoxLayout()
         info_row.setContentsMargins(0, 0, 0, 0)
@@ -213,12 +218,14 @@ class ClipInspector(QWidget):
             sp.setMinimumHeight(24)
             sp.setSuffix(" f")
         sec_trim = _PropSection("トリム")
+        self._sec_trim = sec_trim
         trim_grid = QGridLayout()
         trim_grid.setContentsMargins(0, 0, 0, 0)
         trim_grid.setHorizontalSpacing(6)
         trim_grid.setVerticalSpacing(4)
         l_s = QLabel("開始")
         l_e = QLabel("終了")
+        self._lab_start, self._lab_end = l_s, l_e
         for lb in (l_s, l_e):
             lb.setStyleSheet("color: #94a3b8; font-size: 11px;")
         trim_grid.addWidget(l_s, 0, 0)
@@ -240,6 +247,7 @@ class ClipInspector(QWidget):
             "QPushButton:disabled { color: #475569; border-color: #252932; }"
         )
         sec_xf = _PropSection("トランスフォーム", right_widget=self.reset_xf_btn)
+        self._sec_xf = sec_xf
 
         self.pos_x = _AxisScrubField("X", vmin=-100.0, vmax=100.0, step=0.05, decimals=2, drag_sens=0.01, tooltip="位置 X (m)")
         self.pos_y = _AxisScrubField("Y", vmin=-100.0, vmax=100.0, step=0.05, decimals=2, drag_sens=0.01, tooltip="位置 Y / 高さ (m)")
@@ -255,6 +263,7 @@ class ClipInspector(QWidget):
         }
 
         pos_lab = QLabel("位置 (m)")
+        self._lab_pos = pos_lab
         pos_lab.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 600;")
         pos_row = QHBoxLayout()
         pos_row.setContentsMargins(0, 0, 0, 0)
@@ -263,6 +272,7 @@ class ClipInspector(QWidget):
             pos_row.addWidget(f, 1)
 
         rot_lab = QLabel("回転 (°)")
+        self._lab_rot = rot_lab
         rot_lab.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: 600;")
         rot_row = QHBoxLayout()
         rot_row.setContentsMargins(0, 0, 0, 0)
@@ -275,6 +285,7 @@ class ClipInspector(QWidget):
         qrow.setContentsMargins(0, 2, 0, 0)
         qrow.setSpacing(4)
         qlab = QLabel("向き:")
+        self._lab_yaw = qlab
         qlab.setStyleSheet("color: #64748b; font-size: 10px;")
         qrow.addWidget(qlab)
         self._quick_btns: list[QPushButton] = []
@@ -287,6 +298,7 @@ class ClipInspector(QWidget):
             self._quick_btns.append(b)
 
         hint = QLabel("軸ラベル(X/Y/Z)を左右ドラッグで微調整・ダブルクリックで 0")
+        self._lab_hint = hint
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #64748b; font-size: 10px;")
 
@@ -333,11 +345,12 @@ class ClipInspector(QWidget):
         self.clip_start.blockSignals(True)
         self.clip_end.blockSignals(True)
         if on:
+            from .i18n import t
             self.clip_start.setRange(0, seg.src_frames - 1)
             self.clip_end.setRange(0, seg.src_frames - 1)
             self.clip_start.setValue(seg.start)
             self.clip_end.setValue(seg.end)
-            self.clip_len.setText(f"{seg.end - seg.start + 1} f  (素材 {seg.src_frames} f)")
+            self.clip_len.setText(t("clip.len_fmt", n=seg.end - seg.start + 1, src=seg.src_frames))
             self.clip_file.setText(os.path.basename(seg.path))
             self.clip_file.setToolTip(seg.path)
             for k, f in self._xf_fields.items():
@@ -357,3 +370,17 @@ class ClipInspector(QWidget):
                 f.setValue(0.0)
         self.clip_start.blockSignals(False)
         self.clip_end.blockSignals(False)
+
+    def retranslate_ui(self) -> None:
+        from .i18n import t
+        self._sec_info.set_title(t("clip.sec_clip"))
+        self._sec_trim.set_title(t("clip.sec_trim"))
+        self._sec_xf.set_title(t("clip.sec_xf"))
+        self.clip_source_btn.setText(t("clip.show_src"))
+        self._lab_start.setText(t("clip.start"))
+        self._lab_end.setText(t("clip.end"))
+        self.reset_xf_btn.setText(t("clip.reset"))
+        self._lab_pos.setText(t("clip.pos"))
+        self._lab_rot.setText(t("clip.rot"))
+        self._lab_yaw.setText(t("clip.yaw_quick"))
+        self._lab_hint.setText(t("clip.xf_hint"))

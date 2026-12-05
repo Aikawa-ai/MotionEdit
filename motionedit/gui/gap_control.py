@@ -137,6 +137,7 @@ class GapPanel(QWidget):
         f.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
         kind_lab = QLabel("種類")
         kind_lab.setMinimumWidth(82)
+        self._kind_lab = kind_lab
         f.addRow(kind_lab, self.kind_combo)
 
         self.gap_rows = [("長さ", self.len_combo), ("target の枚数", self.targets_spin),
@@ -220,6 +221,18 @@ class GapPanel(QWidget):
             self.gen_btn.setEnabled(can_generate)
         for w in self.widgets():
             w.blockSignals(False)
+
+    def retranslate_ui(self) -> None:
+        from .i18n import t
+        self._kind_lab.setText(t("joint.kind"))
+        self.kind_combo.blockSignals(True)
+        self.kind_combo.setItemText(0, t("joint.kind_blend"))
+        self.kind_combo.setItemText(1, t("joint.kind_gap"))
+        self.kind_combo.blockSignals(False)
+        for lab, key in zip(self._labels, ("joint.len", "joint.targets", "joint.travel", "joint.var")):
+            lab.setText(t(key))
+        self.gen_btn.setText(t("joint.gen"))
+        self.gen_all_btn.setText(t("joint.gen_all"))
 
 
 class GapMixin:

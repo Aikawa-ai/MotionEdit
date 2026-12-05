@@ -273,19 +273,20 @@ class _BinList(QListWidget):
                 path.lineTo(cx, cy + 4.5)
                 p.drawPath(path)
 
+                from .i18n import t
                 p.setFont(f_main)
                 p.setPen(QColor("#cbd5e1"))
                 p.drawText(
                     QRectF(box.left() + 8, box.top() + 44, box.width() - 16, 20),
                     Qt.AlignCenter,
-                    "FBX をドラッグ&ドロップ",
+                    t("bin.empty_title"),
                 )
                 p.setFont(f_sub)
                 p.setPen(QColor("#64748b"))
                 p.drawText(
                     QRectF(box.left() + 8, box.top() + 65, box.width() - 16, 20),
                     Qt.AlignCenter,
-                    "または ＋素材追加",
+                    t("bin.empty_sub"),
                 )
         p.end()
 
@@ -458,3 +459,12 @@ class MediaBinPanel(QWidget):
         m.addAction("ビンから削除", lambda: self.removeRequested.emit(path))
         m.exec(self.list.mapToGlobal(pos))
         m.deleteLater()
+
+    def retranslate_ui(self) -> None:
+        from .i18n import t
+        self.filter_edit.setPlaceholderText(t("bin.search"))
+        self.add_btn.setText(t("bin.add"))
+        self.rem_btn.setText(t("bin.remove"))
+        self.insert_btn.setText(t("bin.insert"))
+        self._count_label.setText(t("bin.count", n=self.list.count()))
+        self.list.viewport().update()

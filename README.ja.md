@@ -33,6 +33,7 @@ MotionEdit は、バイナリ FBX 7.4 ファイルの**アニメーションカ�
 - **3D トランスフォーム**: クリップごとに **位置 (`X / Y / Z` m)** と **回転 (`X / Y / Z` °)** を軸カラー付きスクラブ入力（横ドラッグで微調整）・クイック `-90° / +90° / 180°` 回転・リセットで編集可能（Undo/Redo・`.meproj`・FBX 書き出し・AI すき間生成に連動）。
 - **ブレンド & 位置合わせ**: クォータニオン球面補間（`smoothstep` / `linear`）、水平位置・向き合わせ（`position` / `position+yaw` / `none`）、腰の高さ補正。
 - **ループ化 & テイク名**: シームレスなループ化（`inplace` / `travel` / `travel+yaw`）と、出力ファイル名への自動テイク名変更（Unity 取り込み向け）。
+- **多言語 UI 対応**: メニュー **表示 → 言語 / Language** から **日本語 / English / 简体中文** を再起動なしで即時切替可能。
 
 ### 4. ローカル AI 連携（任意・MotionBricks / SOMA）
 MotionEdit 本体は **`numpy` と `PySide6` のみ** で動作します。ローカルに MotionBricks 環境と NVIDIA GPU がある場合、以下が利用できます：

@@ -290,3 +290,26 @@ class TransportBar(QFrame):
         self.source_btn.blockSignals(True)
         self.source_btn.setChecked(bool(visible))
         self.source_btn.blockSignals(False)
+
+    def retranslate_ui(self) -> None:
+        from .i18n import t
+        self.loop_chk.setText(t("tb.loop"))
+        self.export_btn.setText(t("tb.export"))
+        for tid in ("select", "razor", "slip", "roll", "slide"):
+            if tid in self.tool_buttons:
+                self.tool_buttons[tid].setText(t(f"tb.tool.{tid}"))
+        self.split_btn.setText(t("tb.split"))
+        self.snap_btn.setText(t("tb.snap"))
+        self.source_btn.setText(t("tb.source"))
+        self.fit_btn.setText(t("tb.fit"))
+        cur = self.display_combo.currentData()
+        self.display_combo.blockSignals(True)
+        for i in range(self.display_combo.count()):
+            dk = self.display_combo.itemData(i)
+            if dk:
+                self.display_combo.setItemText(i, t(f"disp.{dk}"))
+        if cur is not None:
+            idx = self.display_combo.findData(cur)
+            if idx >= 0:
+                self.display_combo.setCurrentIndex(idx)
+        self.display_combo.blockSignals(False)

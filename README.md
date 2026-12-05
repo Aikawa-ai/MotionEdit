@@ -33,6 +33,7 @@ MotionEdit edits **only the animation curves** inside binary FBX 7.4 files. Mesh
 - **Clip Properties**: Per-clip **Position (`X / Y / Z` in meters)** and **Rotation (`X / Y / Z` in degrees)** with color-coded scrubbable axis fields, quick `-90° / +90° / 180°` yaw buttons, and reset — all synced with Undo/Redo, `.meproj` project files, and FBX export.
 - **Crossfade Blending & Root Alignment**: Quaternion SLERP blending (`smoothstep` / `linear`), root horizontal/yaw alignment (`position`, `position+yaw`, `none`), and automatic hip-height scaling.
 - **Looping & Take Naming**: One-click seamless looping (`inplace` / `travel` / `travel+yaw`) and optional automatic AnimationStack/Take renaming to match output filenames (ideal for Unity).
+- **Multi-Language UI**: Live language switching between **Japanese / English / Simplified Chinese** via **View → Language** (no restart required).
 
 ### 4. Optional Local AI Integration ([MotionBricks](https://github.com/NVlabs/MotionBricks) / SOMA)
 MotionEdit works standalone with **only `numpy` and `PySide6`**. If you also have a local MotionBricks environment and an NVIDIA GPU:

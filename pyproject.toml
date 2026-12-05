@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "motionedit"
+version = "3.0.0"
+description = "Non-destructive FBX motion editor with a FilmCraft/Premiere-style NLE timeline, dual Source/Program monitors, SOMA 3D preview, and optional local MotionBricks AI inbetweening."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.24",
+    "PySide6>=6.6",
+]
+keywords = ["fbx", "animation", "motion-capture", "nle", "timeline", "mocap", "3d", "pyside6"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+
+[project.urls]
+Homepage = "https://github.com/Aikawa-ai/MotionEdit"
+Repository = "https://github.com/Aikawa-ai/MotionEdit"
+Issues = "https://github.com/Aikawa-ai/MotionEdit/issues"
+
+[project.scripts]
+motionedit = "motionedit.cli:main"
+
+[project.gui-scripts]
+motionedit-gui = "motionedit.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["motionedit*"]
+
+[tool.setuptools.package-data]
+"motionedit.gui" = ["resources/*"]

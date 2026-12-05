@@ -1,0 +1,28 @@
+# Test outputs and local exports
+test_output/
+output/
+proj/
+*.meproj
+*.meproj.gen/
+
+# Local-only dev notes and test sample paths
+docs/HANDOFF.md
+docs/audit*.md
+docs/design*.md
+tests/local_samples.py
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+build/
+dist/
+*.egg-info/
+
+# Temp / logs / OS files
+*.tmp
+*.log
+.DS_Store
+Thumbs.db

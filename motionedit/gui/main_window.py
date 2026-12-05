@@ -20,11 +20,14 @@ from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication
                                QSplitter, QStackedWidget, QTabBar, QTabWidget, QVBoxLayout, QWidget)
 
 from .. import __version__
+from ..core import audio as aud
+from ..core import keyframes as kf_mod
 from ..core import sequence as sq
 from ..core.errors import MotionEditError
 from ..core.motion import MotionClip, load_clip
 from ..core.ops import ALIGN_MODES, check_compatible
 from . import i18n
+from .audio_player import AudioPlayer
 from .bone_tree import BoneTree
 from .clip_inspector import ClipInspector
 from .export_worker import ExportWorker
@@ -452,6 +455,13 @@ class MainWindow(QMainWindow, GapMixin):
         st_.sourceRequested.connect(self.show_source)
         st_.contextRequested.connect(self._context_menu)
         st_.viewChanged.connect(self._sync_scrollbar)
+        self.audio_media: dict[str, aud.AudioData] = {}
+        self.audio_player = AudioPlayer()
+        st_.audioDropped.connect(self._on_audio_dropped)
+        st_.audioMoved.connect(self._on_audio_moved)
+        st_.audioContextRequested.connect(self._audio_context_menu)
+        self.transport_bar.audio_add_btn.clicked.connect(self.import_audio_dialog)
+        self.transport_bar.audio_mute_btn.toggled.connect(self._toggle_master_mute)
         self.media_bin.importRequested.connect(self.import_to_bin_dialog)
         self.media_bin.filesDropped.connect(lambda ps: self.handle_dropped_fbx(ps, target="bin"))
         self.media_bin.previewRequested.connect(self.preview_bin_media)
@@ -488,6 +498,15 @@ class MainWindow(QMainWindow, GapMixin):
         self.clip_source_btn.clicked.connect(lambda: self.show_source(self._sel_index()))
         self.clip_inspector.transformChanged.connect(self._clip_transform_changed)
         self.clip_inspector.resetTransformRequested.connect(self._clip_transform_reset)
+        self.clip_inspector.xfKeyToggled.connect(self._on_xf_key_toggled)
+        self.clip_inspector.xfKeyJumpRequested.connect(self._on_clip_local_jump)
+        self.clip_inspector.xfKeysCleared.connect(self._on_xf_keys_cleared)
+        self.clip_inspector.xfKeyEasingChanged.connect(self._on_xf_key_easing)
+        self.clip_inspector.speedChanged.connect(self._on_clip_speed_changed)
+        self.clip_inspector.timeKeyToggled.connect(self._on_time_key_toggled)
+        self.clip_inspector.timeKeyUpdated.connect(self._on_time_key_updated)
+        self.clip_inspector.timeKeyJumpRequested.connect(self._on_clip_local_jump)
+        self.clip_inspector.timePresetRequested.connect(self._on_time_preset)
         self.export_btn.clicked.connect(self.export_dialog)
         self.split_btn.clicked.connect(self.split_at_playhead)
         self.undo_btn.clicked.connect(self.undo_stack.undo)
@@ -810,6 +829,7 @@ class MainWindow(QMainWindow, GapMixin):
             self.sel_kind, self.sel_joint = "none", -1
         self._load_finish_ui()
         self._save_finish_settings()  # 元に戻した設定も次の起動に残す(監査3 #8)
+        self._sync_audio_timeline()
         self._refresh_all(select=select, recompute=not later)
         if later:
             self.schedule_recompute()
@@ -846,7 +866,7 @@ class MainWindow(QMainWindow, GapMixin):
         joints = tuple(dataclasses.replace(old[k] if k < len(old) else sq.Junction(), blend=j.blend, align=j.align,
                                            gap=j.gap) for k, j in enumerate(st.joints))
         spec = sq.SeqSpec(segs, joints, st.easing, st.root_bone, st.hip_height, st.loop_enabled, st.loop_blend,
-                          st.loop_root)
+                          st.loop_root, self.spec.audio_clips)
         try:
             sq.validate(spec)
         except ValueError:
@@ -1755,12 +1775,20 @@ class MainWindow(QMainWindow, GapMixin):
             self.root_combo.setCurrentIndex(max(0, idx))
         self.root_combo.blockSignals(False)
 
+    def _current_seg_local_frame(self, k: int) -> int:
+        if not (0 <= k < len(self.spec.segs)):
+            return 0
+        lay = sq.layout(self.spec)
+        c = self.seq_timeline.frame + self.seq_timeline.offset
+        lf = c - lay.pos[k]
+        return max(0, min(sq.seg_len(self.spec.segs[k]) - 1, lf))
+
     def _refresh_clip_box(self) -> None:
         idxs = self._sel_indices()
         multi = self.sel_kind == "seg" and len(idxs) > 1
         k = idxs[0] if (self.sel_kind == "seg" and len(idxs) == 1) else -1
         if k >= 0:
-            self.clip_inspector.load_seg(self.spec.segs[k])
+            self.clip_inspector.load_seg(self.spec.segs[k], local_frame=self._current_seg_local_frame(k))
         elif multi:
             total = sum(sq.seg_len(self.spec.segs[i]) for i in idxs)
             self.clip_inspector.load_seg(None, multi_count=len(idxs), multi_frames=total)
@@ -1998,11 +2026,20 @@ class MainWindow(QMainWindow, GapMixin):
         k = self._sel_index()
         if self.sel_kind != "seg" or k < 0:
             return
+        seg = self.spec.segs[k]
         try:
+            if seg.xf_keys:
+                lf = self._current_seg_local_frame(k)
+                prev = next((kf for kf in seg.xf_keys if kf.frame == lf), None)
+                em = prev.easing if prev is not None else str(self.clip_inspector.xf_kf_easing.currentData() or "linear")
+                kf = kf_mod.TransformKey(frame=lf, easing=em, **{c: float(values[c]) for c in ("tx", "ty", "tz", "rx", "ry", "rz")})
+                new = sq.upsert_xf_key(self.spec, k, kf)
+                self.commit(new, "トランスフォームキー", ("transform_kf", seg.uid, lf), later=True)
+                return
             new = sq.set_transform(self.spec, k, **values)
         except ValueError:
             return
-        self.commit(new, "トランスフォーム", ("transform", self.spec.segs[k].uid), later=True)
+        self.commit(new, "トランスフォーム", ("transform", seg.uid), later=True)
 
     def _clip_transform_reset(self) -> None:
         self._pull_st()
@@ -2010,7 +2047,217 @@ class MainWindow(QMainWindow, GapMixin):
         if self.sel_kind != "seg" or k < 0:
             return
         new = sq.set_transform(self.spec, k, tx=0.0, ty=0.0, tz=0.0, rx=0.0, ry=0.0, rz=0.0)
+        new = sq.set_xf_keys(new, k, ())
         self.commit(new, "トランスフォームをリセット")
+
+    def _on_xf_key_toggled(self, local_f: int, values: dict, easing: str) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        seg = self.spec.segs[k]
+        if any(kf.frame == local_f for kf in seg.xf_keys):
+            new = sq.remove_xf_key(self.spec, k, local_f)
+            self.commit(new, "キーフレーム削除")
+        else:
+            kf = kf_mod.TransformKey(frame=local_f, easing=easing, **{c: float(values[c]) for c in ("tx", "ty", "tz", "rx", "ry", "rz")})
+            new = sq.upsert_xf_key(self.spec, k, kf)
+            self.commit(new, "キーフレーム追加")
+
+    def _on_xf_key_easing(self, local_f: int, easing: str) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        seg = self.spec.segs[k]
+        cur = next((kf for kf in seg.xf_keys if kf.frame == local_f), None)
+        if cur is None or cur.easing == easing:
+            return
+        new = sq.upsert_xf_key(self.spec, k, dataclasses.replace(cur, easing=easing))
+        self.commit(new, "キーフレーム補間変更")
+
+    def _on_xf_keys_cleared(self) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0 or not self.spec.segs[k].xf_keys:
+            return
+        self.commit(sq.set_xf_keys(self.spec, k, ()), "キーフレーム全削除")
+
+    def _on_clip_local_jump(self, local_f: int) -> None:
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        lay = sq.layout(self.spec)
+        d = lay.pos[k] + int(local_f) - self.seq_timeline.offset
+        self.set_frame(d)
+
+    def _on_clip_speed_changed(self, speed: float) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        seg = self.spec.segs[k]
+        if not seg.time_keys and abs(float(seg.speed) - float(speed)) < 1e-4:
+            return
+        self.commit(sq.set_speed(self.spec, k, speed), "再生速度", ("speed", seg.uid), later=True)
+
+    def _on_time_key_toggled(self, out_f: int, src_f: float, easing: str) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        seg = self.spec.segs[k]
+        if any(tk.out_frame == out_f for tk in seg.time_keys):
+            new = sq.remove_time_key(self.spec, k, out_f)
+            self.commit(new, "タイムリマップキー削除")
+            return
+        raw_len = max(1, seg.end - seg.start + 1)
+        out_len = sq.seg_len(seg)
+        keys = list(seg.time_keys)
+        if not keys:
+            # 初回キー追加時は先頭と末尾のアンカーを自動生成
+            keys = [
+                kf_mod.TimeKey(0, 0.0, easing="linear"),
+                kf_mod.TimeKey(max(1, out_len - 1), float(raw_len - 1), easing="linear"),
+            ]
+        keys = [tk for tk in keys if tk.out_frame != out_f]
+        keys.append(kf_mod.TimeKey(out_f, src_f, easing=easing))
+        self.commit(sq.set_time_keys(self.spec, k, keys), "タイムリマップキー追加")
+
+    def _on_time_key_updated(self, out_f: int, src_f: float, easing: str) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        seg = self.spec.segs[k]
+        if not seg.time_keys:
+            return
+        new = sq.upsert_time_key(self.spec, k, kf_mod.TimeKey(out_f, src_f, easing=easing))
+        self.commit(new, "タイムリマップ調整", ("time_kf", seg.uid, out_f), later=True)
+
+    def _on_time_preset(self, preset: str, local_f: int) -> None:
+        self._pull_st()
+        k = self._sel_index()
+        if self.sel_kind != "seg" or k < 0:
+            return
+        seg = self.spec.segs[k]
+        raw_len = max(1, seg.end - seg.start + 1)
+        if preset == "reset":
+            new = sq.set_speed(self.spec, k, 1.0)
+            self.commit(new, "タイムリマップをリセット")
+            return
+        if preset == "ramp":
+            # 中央区間を滑らかなスローモーション(約 0.35x)にする 4 点ランプ
+            s1 = raw_len * 0.3
+            s2 = raw_len * 0.7
+            o1 = max(1, int(round(s1)))
+            o2 = o1 + max(2, int(round((s2 - s1) / 0.35)))
+            o3 = o2 + max(1, int(round(raw_len - 1 - s2)))
+            keys = [
+                kf_mod.TimeKey(0, 0.0, "ease_in_out"),
+                kf_mod.TimeKey(o1, s1, "ease_in_out"),
+                kf_mod.TimeKey(o2, s2, "ease_in_out"),
+                kf_mod.TimeKey(o3, float(raw_len - 1), "linear"),
+            ]
+            self.commit(sq.set_time_keys(self.spec, k, keys), "スローランプ適用")
+            return
+        if preset == "freeze":
+            # 現在位置のフレームで 15 フレーム静止(フリーズフレーム)
+            hold = 15
+            curve = kf_mod.eval_time_curve(seg.time_keys, seg.speed, raw_len)
+            lf = max(0, min(len(curve) - 1, local_f))
+            sf_hold = float(curve[lf])
+            o_end = max(lf + hold + 1, len(curve) - 1 + hold)
+            keys = [
+                kf_mod.TimeKey(0, 0.0, "linear"),
+                kf_mod.TimeKey(lf, sf_hold, "linear"),
+                kf_mod.TimeKey(lf + hold, sf_hold, "linear"),
+                kf_mod.TimeKey(o_end, float(raw_len - 1), "linear"),
+            ]
+            self.commit(sq.set_time_keys(self.spec, k, keys), "フリーズフレーム (+15f)")
+
+    # ---------------------------------------------------------------- オーディオトラック
+    def _sync_audio_timeline(self) -> None:
+        clip, _ = self.display_clip()
+        fps = clip.fps if clip is not None and clip.fps > 0 else 30.0
+        self.seq_timeline.set_audio_data(self.audio_media, fps=fps)
+
+    def _toggle_master_mute(self, muted: bool) -> None:
+        self.audio_player.muted = bool(muted)
+        self.transport_bar.audio_mute_btn.setText("🔇" if muted else "🔊")
+        if muted:
+            self.audio_player.stop()
+
+    def import_audio_dialog(self) -> None:
+        start_dir = self._last_dir("lastAudioDir")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "音声ファイルを開く", start_dir,
+            "Audio (*.wav *.mp3 *.m4a *.ogg *.flac);;WAV (*.wav);;All (*.*)",
+        )
+        if not path:
+            return
+        self.settings.setValue("lastAudioDir", os.path.dirname(path))
+        self.add_audio_file(path, offset_frame=max(0, self.seq_timeline.frame + self.seq_timeline.offset))
+
+    def add_audio_file(self, path: str, offset_frame: int = 0) -> bool:
+        try:
+            data = aud.load_audio(path)
+        except aud.AudioError as e:
+            if not getattr(self, "quiet", False):
+                QMessageBox.warning(self, "音声を読み込めません", str(e))
+            return False
+        self.audio_media[sq.norm_path(data.path)] = data
+        ac = sq.AudioClipSpec(uid=sq.next_audio_uid(self.spec), path=data.path, offset_frame=int(offset_frame))
+        self.commit(sq.add_audio_clip(self.spec, ac), "音声追加")
+        self._sync_audio_timeline()
+        self.statusBar().showMessage(f"音声を追加しました: {os.path.basename(data.path)} ({data.duration_sec:.2f}s)", 5000)
+        return True
+
+    def _on_audio_dropped(self, path: str, offset_frame: int) -> None:
+        self.add_audio_file(path, offset_frame=offset_frame)
+
+    def _on_audio_moved(self, uid: int, new_offset: int) -> None:
+        try:
+            self.commit(sq.update_audio_clip(self.spec, uid, offset_frame=int(new_offset)), "音声の移動")
+        except ValueError:
+            pass
+
+    def _audio_context_menu(self, uid: int, gpos) -> None:
+        ac = next((a for a in self.spec.audio_clips if a.uid == uid), None)
+        if ac is None:
+            return
+        m = QMenu(self)
+        act_mute = m.addAction(i18n.t("audio.menu_unmute") if ac.muted else i18n.t("audio.menu_mute"))
+        act_mute.triggered.connect(lambda: self.commit(sq.update_audio_clip(self.spec, uid, muted=not ac.muted), "音声ミュート"))
+        m.addSeparator()
+        for pct in (50, 100, 150):
+            act_v = m.addAction(i18n.t("audio.menu_vol", p=pct))
+            act_v.setCheckable(True)
+            act_v.setChecked(abs(ac.volume - pct / 100.0) < 0.05)
+            act_v.triggered.connect(lambda _c=False, v=pct / 100.0: self.commit(sq.update_audio_clip(self.spec, uid, volume=v), "音声音量"))
+        m.addSeparator()
+        act_zero = m.addAction(i18n.t("audio.menu_reset_offset"))
+        act_zero.triggered.connect(lambda: self.commit(sq.update_audio_clip(self.spec, uid, offset_frame=0), "音声位置リセット"))
+        act_del = m.addAction(i18n.t("audio.menu_remove"))
+        act_del.triggered.connect(lambda: self.commit(sq.remove_audio_clip(self.spec, uid), "音声削除"))
+        m.exec(gpos)
+
+    def _start_audio_for_frame(self, frame: int, clip: MotionClip, rate: float) -> None:
+        if not self.spec.audio_clips or rate <= 0.0:
+            self.audio_player.stop()
+            return
+        pairs = []
+        for a in self.spec.audio_clips:
+            d = self.audio_media.get(sq.norm_path(a.path))
+            if d is not None:
+                pairs.append((a, d))
+        if not pairs:
+            return
+        fps = max(1.0, float(clip.fps))
+        start_sec = float(frame + self.seq_timeline.offset) / fps
+        rem_frames = max(1, clip.n_frames - frame)
+        rem_sec = float(rem_frames) / (fps * max(0.05, float(rate)))
+        self.audio_player.play_from(start_sec, rem_sec, pairs, fps, rate=rate)
 
     def _joint_changed(self) -> None:
         self._pull_st()
@@ -2413,6 +2660,9 @@ class MainWindow(QMainWindow, GapMixin):
             self.seq_timeline.set_frame(f, follow=from_tick)
             if self.zoom_bar is not None:
                 self.zoom_bar.sync_from_timeline(self.seq_timeline)
+            k_sel = self._sel_index()
+            if self.sel_kind == "seg" and k_sel >= 0:
+                self.clip_inspector.set_local_frame(self._current_seg_local_frame(k_sel))
         if self.frame_spin.value() != f:
             self.frame_spin.blockSignals(True)
             self.frame_spin.setValue(f)
@@ -2422,6 +2672,8 @@ class MainWindow(QMainWindow, GapMixin):
             # 再生中にスクラブや Home/End をしたら、そこから再生を続ける
             self._play_origin = f
             self._clock.restart()
+            if not source and clip is not None:
+                self._start_audio_for_frame(f, clip, self._play_rate)
 
     def step(self, d: int) -> None:
         self.stop()
@@ -2434,7 +2686,7 @@ class MainWindow(QMainWindow, GapMixin):
         self._start_play(1.0)
 
     def _start_play(self, rate: float) -> None:
-        clip, _ = self.display_clip()
+        clip, source = self.display_clip()
         if clip is None:
             return
         self._play_rate = float(rate)
@@ -2446,6 +2698,8 @@ class MainWindow(QMainWindow, GapMixin):
         self._clock.start()
         self.timer.start(max(1, int(1000 / (clip.fps * max(1.0, abs(rate))) / 2)))
         self.play_btn.setText("❚❚")
+        if not source:
+            self._start_audio_for_frame(self._play_origin, clip, self._play_rate)
 
     def shuttle(self, direction: int) -> None:
         """J(-1) / L(+1) のシャトル再生(同方向を重ね押しすると 2x → 4x)。"""
@@ -2460,33 +2714,42 @@ class MainWindow(QMainWindow, GapMixin):
 
     def stop(self) -> None:
         self.timer.stop()
+        self.audio_player.stop()
         self._play_rate = 1.0
         self.play_btn.setText("▶")
 
     def _tick(self) -> None:
-        clip, _ = self.display_clip()
+        clip, source = self.display_clip()
         if clip is None:
             self.stop()
             return
         df = int(self._clock.elapsed() / 1000.0 * clip.fps * self._play_rate)
         f = self._play_origin + df
         n = clip.n_frames
+        wrapped = False
         if clip.loop and self.loop_chk.isChecked():
             L = clip.loop["period"]  # 閉じのフレーム(= 先頭)を二度表示しない
             if f >= L or f < 0:
                 f %= L
+                wrapped = True
         elif f >= n:
             if self.loop_chk.isChecked():
                 f %= n
+                wrapped = True
             else:
                 f = n - 1
                 self.stop()
         elif f < 0:
             if self.loop_chk.isChecked():
                 f %= n
+                wrapped = True
             else:
                 f = 0
                 self.stop()
+        if wrapped and self.timer.isActive() and not source:
+            self._play_origin = f
+            self._clock.restart()
+            self._start_audio_for_frame(f, clip, self._play_rate)
         if f != self.timeline.frame:
             self.set_frame(f, from_tick=True)
 
@@ -2706,6 +2969,16 @@ class MainWindow(QMainWindow, GapMixin):
         self._cache.clear()
         self._compat_ok.clear()
         self.media.update(media)
+        self.audio_media.clear()
+        for a in spec.audio_clips:
+            if os.path.isfile(a.path):
+                try:
+                    ad = aud.load_audio(a.path)
+                    self.audio_media[sq.norm_path(ad.path)] = ad
+                except aud.AudioError as e:
+                    warns.append(str(e))
+            else:
+                warns.append(f"音声ファイルが見つかりません: {a.path}")
         for p, c in media.items():
             self._register_bin_media(p, c, refresh=False)
         self._refresh_media_bin()
@@ -2813,11 +3086,15 @@ class MainWindow(QMainWindow, GapMixin):
         paths = [p for p in urls if p.lower().endswith(".fbx")]
         if paths:
             self.handle_dropped_fbx(paths, target="timeline")
+        apaths = [p for p in urls if aud.is_audio_path(p)]
+        for ap in apaths:
+            self.add_audio_file(ap, offset_frame=max(0, self.seq_timeline.frame + self.seq_timeline.offset))
 
     def closeEvent(self, ev) -> None:
         if not self.maybe_save():
             ev.ignore()
             return
+        self.audio_player.stop()
         if self._worker is not None and self._worker.isRunning():
             self._worker.wait(10000)
         if self._soma_mesh_loader is not None and self._soma_mesh_loader.isRunning():

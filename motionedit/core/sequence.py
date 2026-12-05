@@ -16,6 +16,16 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from . import ops
+from .keyframes import (
+    KF_EASINGS,
+    TimeKey,
+    TransformKey,
+    eval_time_curve,
+    eval_transform_curve,
+    normalize_time_keys,
+    normalize_xf_keys,
+    time_remap_out_len,
+)
 from .motion import MotionClip
 from .ops import LOOP_ROOT_MODES, concat, cut, make_loop
 
@@ -40,9 +50,25 @@ class Seg:
     rx: float = 0.0     # 回転オフセット X / Pitch (度)
     ry: float = 0.0     # 回転オフセット Y / Yaw (度)
     rz: float = 0.0     # 回転オフセット Z / Roll (度)
+    speed: float = 1.0  # 一様速度倍率 (0.05..20.0)
+    xf_keys: tuple[TransformKey, ...] = ()
+    time_keys: tuple[TimeKey, ...] = ()
+
+
+@dataclass(frozen=True)
+class AudioClipSpec:
+    """タイムライン上のオーディオクリップ(音合わせ用)。"""
+    uid: int
+    path: str
+    offset_frame: int = 0
+    trim_in: float = 0.0
+    trim_out: float | None = None
+    volume: float = 1.0
+    muted: bool = False
 
 
 _XF_KEYS = ("tx", "ty", "tz", "rx", "ry", "rz")
+_AUDIO_EDIT_KEYS = ("offset_frame", "trim_in", "trim_out", "volume", "muted")
 
 
 def seg_transform(s: Seg) -> tuple[float, float, float, float, float, float]:
@@ -50,7 +76,13 @@ def seg_transform(s: Seg) -> tuple[float, float, float, float, float, float]:
 
 
 def has_transform(s: Seg) -> bool:
+    if s.xf_keys:
+        return True
     return any(abs(v) > 1e-9 for v in seg_transform(s))
+
+
+def has_time_remap(s: Seg) -> bool:
+    return bool(s.time_keys) or abs(float(s.speed) - 1.0) > 1e-6
 
 
 @dataclass(frozen=True)
@@ -74,6 +106,7 @@ class SeqSpec:
     loop_enabled: bool = False
     loop_blend: int = 10
     loop_root: str = "inplace"
+    audio_clips: tuple[AudioClipSpec, ...] = ()
 
 
 _SETTING_KEYS = ("easing", "root_bone", "hip_height", "loop_enabled", "loop_blend", "loop_root")
@@ -108,6 +141,28 @@ def validate(spec: SeqSpec) -> None:
             val = getattr(s, k_xf)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
                 raise ValueError(f"ブロックの変換 {k_xf}={val!r} は有限な数値にしてください")
+        if isinstance(s.speed, bool) or not isinstance(s.speed, (int, float)) or not math.isfinite(float(s.speed)) or not (0.05 <= float(s.speed) <= 20.0):
+            raise ValueError(f"ブロックの速度 {s.speed!r} は 0.05〜20.0 の数値にしてください")
+        for kf in s.xf_keys:
+            if not isinstance(kf, TransformKey) or not _is_int(kf.frame) or kf.frame < 0:
+                raise ValueError("トランスフォームキーフレームが不正です")
+            if kf.easing not in KF_EASINGS:
+                raise ValueError(f"キーフレーム補間 {kf.easing!r} は不正です")
+        for tk in s.time_keys:
+            if not isinstance(tk, TimeKey) or not _is_int(tk.out_frame) or tk.out_frame < 0:
+                raise ValueError("タイムリマップキーフレームが不正です")
+            if not math.isfinite(float(tk.src_frame)) or float(tk.src_frame) < 0.0:
+                raise ValueError("タイムリマップの素材フレームが不正です")
+            if tk.easing not in KF_EASINGS:
+                raise ValueError(f"キーフレーム補間 {tk.easing!r} は不正です")
+    auids = [a.uid for a in spec.audio_clips]
+    if len(set(auids)) != len(auids):
+        raise ValueError("オーディオクリップの番号(uid)が重複しています")
+    for a in spec.audio_clips:
+        if not isinstance(a, AudioClipSpec) or not _is_int(a.uid) or not _is_int(a.offset_frame):
+            raise ValueError("オーディオクリップの指定が不正です")
+        if isinstance(a.volume, bool) or not isinstance(a.volume, (int, float)) or not (0.0 <= float(a.volume) <= 3.0):
+            raise ValueError("オーディオ音量は 0.0〜3.0 です")
     for k, j in enumerate(spec.joints):
         if not _is_int(j.blend) or j.blend < 0:
             raise ValueError(f"つなぎ目 {k + 1} のブレンド {j.blend!r} は 0 以上の整数にしてください")
@@ -135,7 +190,8 @@ def validate(spec: SeqSpec) -> None:
 # ---------------------------------------------------------------- 配置(§4.1)
 
 def seg_len(s: Seg) -> int:
-    return s.end - s.start + 1
+    raw = s.end - s.start + 1
+    return time_remap_out_len(s.time_keys, s.speed, raw)
 
 
 def effective_blends(spec: SeqSpec) -> list[int]:
@@ -159,11 +215,13 @@ def max_blend(spec: SeqSpec, k: int, eff: list[int] | None = None) -> int:
 
 
 def is_through(spec: SeqSpec, k: int, eff: list[int] | None = None) -> bool:
-    """通し編集か(同じ素材の連続した範囲が、ブレンド 0・すき間なし・同じ変換で隣り合う)。"""
+    """通し編集か(同じ素材の連続した範囲が、ブレンド 0・すき間なし・同じ変換・キー/リマップなしで隣り合う)。"""
     eff = effective_blends(spec) if eff is None else eff
     a, b = spec.segs[k], spec.segs[k + 1]
     return (norm_path(a.path) == norm_path(b.path) and a.end + 1 == b.start
             and seg_transform(a) == seg_transform(b)
+            and not a.xf_keys and not b.xf_keys
+            and not has_time_remap(a) and not has_time_remap(b)
             and eff[k] == 0 and spec.joints[k].gap == 0)
 
 
@@ -337,14 +395,31 @@ def _endpoint_error(res, ref) -> tuple[float, float]:
     return dpos, ang
 
 
+def _apply_seg_effects(B: MotionClip, seg: Seg, *, root_bone: str | None) -> MotionClip:
+    """単一ブロックにタイムリマップと 3D トランスフォーム(静的またはキーフレーム)を適用する。"""
+    if has_time_remap(seg):
+        sf = eval_time_curve(seg.time_keys, seg.speed, B.n_frames)
+        B = ops.resample_clip_time(B, sf)
+    if seg.xf_keys:
+        curve = eval_transform_curve(seg.xf_keys, seg_transform(seg), B.n_frames)
+        B = ops.apply_clip_transform_curves(B, curve, root_bone=root_bone)
+    else:
+        xf = seg_transform(seg)
+        if any(abs(v) > 1e-9 for v in xf):
+            B = ops.apply_clip_transform(B, *xf, root_bone=root_bone)
+    return B
+
+
 def _gap_step(spec: SeqSpec, k: int, R: MotionClip, head: MotionClip, bsrc: MotionClip, nxt, lay: Layout,
-              prev_gaps: list, gens, ref, key, nkey, cache, nxt_xf=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)):
+              prev_gaps: list, gens, ref, key, nkey, cache, nxt_seg: Seg | None = None):
     """すき間のつなぎ目 k(§7.6)。戻り値: (新しい R, 新しいキー, GapInfo)。"""
     from .gen import GapRequest, heading_for_variation, tokens_for_gap
     from .soma import fbx_to_soma, soma_to_clip
     j = spec.joints[k]
     G = j.gap
     B = cut(bsrc, nxt[1], nxt[2])
+    if nxt_seg is not None and has_time_remap(nxt_seg):
+        B = ops.resample_clip_time(B, eval_time_curve(nxt_seg.time_keys, nxt_seg.speed, B.n_frames))
     nR = R.n_frames
     # 1. SOMA どうしか
     reason = None
@@ -358,8 +433,12 @@ def _gap_step(spec: SeqSpec, k: int, R: MotionClip, head: MotionClip, bsrc: Moti
     theta, d, c, pinfo = ops.gap_placement(tail, _slice(B, range(kT)), gap=G, align=j.align, targets=kT,
                                            travel=j.gap_travel, root_bone=spec.root_bone)
     Bp = ops.transform_root(B, theta, d, c, root_bone=spec.root_bone)
-    if any(abs(v) > 1e-9 for v in nxt_xf):
-        Bp = ops.apply_clip_transform(Bp, *nxt_xf, root_bone=spec.root_bone)
+    if nxt_seg is not None and has_transform(nxt_seg):
+        if nxt_seg.xf_keys:
+            curve = eval_transform_curve(nxt_seg.xf_keys, seg_transform(nxt_seg), Bp.n_frames)
+            Bp = ops.apply_clip_transform_curves(Bp, curve, root_bone=spec.root_bone)
+        else:
+            Bp = ops.apply_clip_transform(Bp, *seg_transform(nxt_seg), root_bone=spec.root_bone)
     # 3. 生成の入力
     req = None
     res = None
@@ -418,7 +497,7 @@ def assemble(spec: SeqSpec, media: Mapping[str, MotionClip], *, gens=None, soma_
         return AssembleResult(None, lay, blend_notes=notes)
     eff = list(lay.eff)
     runs, rj = runs_of(spec, eff)
-    run_xfs = [seg_transform(spec.segs[0])] + [seg_transform(spec.segs[k + 1]) for k in rj]
+    run_segs = [spec.segs[0]] + [spec.segs[k + 1] for k in rj]
 
     def clip_of(path: str) -> MotionClip:
         c = media.get(path)
@@ -430,16 +509,15 @@ def assemble(spec: SeqSpec, media: Mapping[str, MotionClip], *, gens=None, soma_
 
     head = (spec.easing, spec.root_bone, bool(spec.hip_height))
 
-    def run_key(r, xf):
+    def run_key(r, s: Seg):
         c = clip_of(r[0])
-        return (norm_path(r[0]), id(c), r[1], r[2], xf)
+        return (norm_path(r[0]), id(c), r[1], r[2], seg_transform(s), s.xf_keys, round(float(s.speed), 6), s.time_keys)
 
-    key = head + (run_key(runs[0], run_xfs[0]),)
+    key = head + (run_key(runs[0], run_segs[0]),)
     R = cache.get(key) if cache is not None else None
     if R is None:
         R = cut(clip_of(runs[0][0]), runs[0][1], runs[0][2])
-        if any(abs(v) > 1e-9 for v in run_xfs[0]):
-            R = ops.apply_clip_transform(R, *run_xfs[0], root_bone=spec.root_bone)
+        R = _apply_seg_effects(R, run_segs[0], root_bone=spec.root_bone)
         if len(runs) == 1:
             R = R.copy()
             R.loop = None
@@ -449,22 +527,28 @@ def assemble(spec: SeqSpec, media: Mapping[str, MotionClip], *, gens=None, soma_
     for i, k in enumerate(rj):
         j = spec.joints[k]
         nxt = runs[i + 1]
-        nxf = run_xfs[i + 1]
+        nseg = run_segs[i + 1]
         if j.gap > 0:
             got, gkey, info = _gap_step(spec, k, R, clip_of(runs[0][0]), clip_of(nxt[0]), nxt, lay, gaps, gens,
-                                        soma_ref, key, run_key(nxt, nxf), cache, nxt_xf=nxf)
+                                        soma_ref, key, run_key(nxt, nseg), cache, nxt_seg=nseg)
             gaps.append(info)
             key = gkey
             R = got
             continue
-        key = key + ((eff[k], j.align, 0, None), run_key(nxt, nxf))
+        key = key + ((eff[k], j.align, 0, None), run_key(nxt, nseg))
         got = cache.get(key) if cache is not None else None
         if got is None:
             B = cut(clip_of(nxt[0]), nxt[1], nxt[2])
-            if any(abs(v) > 1e-9 for v in nxf):
+            if has_time_remap(nseg):
+                B = ops.resample_clip_time(B, eval_time_curve(nseg.time_keys, nseg.speed, B.n_frames))
+            if has_transform(nseg):
                 if j.align != "none":
                     B = ops.align_clip_to(R, B, blend_frames=eff[k], align=j.align, root_bone=spec.root_bone)
-                B = ops.apply_clip_transform(B, *nxf, root_bone=spec.root_bone)
+                if nseg.xf_keys:
+                    curve = eval_transform_curve(nseg.xf_keys, seg_transform(nseg), B.n_frames)
+                    B = ops.apply_clip_transform_curves(B, curve, root_bone=spec.root_bone)
+                else:
+                    B = ops.apply_clip_transform(B, *seg_transform(nseg), root_bone=spec.root_bone)
                 got = concat(R, B, blend_frames=eff[k], align="none", easing=spec.easing, root_bone=spec.root_bone,
                              hip_height=spec.hip_height)
             else:
@@ -600,9 +684,16 @@ def split(spec: SeqSpec, frame: int, new_uid: int) -> SeqSpec:
     lay = layout(spec)
     k, left = split_point(spec, frame, lay)
     s = spec.segs[k]
+    if has_time_remap(s):
+        raise ValueError("タイムリマップ適用中のクリップは分割できません(先に速度/リマップをリセットしてください)")
     x = s.start + left
-    a = dataclasses.replace(s, end=x - 1)
-    b = dataclasses.replace(s, uid=new_uid, start=x)
+    if s.xf_keys:
+        keys_a = tuple(kf for kf in s.xf_keys if kf.frame < left)
+        keys_b = tuple(dataclasses.replace(kf, frame=kf.frame - left) for kf in s.xf_keys if kf.frame >= left)
+    else:
+        keys_a, keys_b = (), ()
+    a = dataclasses.replace(s, end=x - 1, xf_keys=keys_a)
+    b = dataclasses.replace(s, uid=new_uid, start=x, xf_keys=keys_b)
     segs = list(spec.segs)
     segs[k:k + 1] = [a, b]
     joints = list(spec.joints)
@@ -761,3 +852,102 @@ def move_many(spec: SeqSpec, indices, dst: int) -> SeqSpec:
     if new_segs == spec.segs:
         return spec
     return _done(dataclasses.replace(spec, segs=new_segs))
+
+
+# ---------------------------------------------------------------- キーフレーム / タイムリマップ / オーディオ編集
+
+def set_xf_keys(spec: SeqSpec, index: int, keys: tuple[TransformKey, ...] | list[TransformKey]) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    norm = normalize_xf_keys(keys)
+    segs = list(spec.segs)
+    segs[index] = dataclasses.replace(segs[index], xf_keys=norm)
+    return _done(dataclasses.replace(spec, segs=tuple(segs)))
+
+
+def upsert_xf_key(spec: SeqSpec, index: int, key: TransformKey) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    s = spec.segs[index]
+    keys = [k for k in s.xf_keys if k.frame != int(key.frame)]
+    keys.append(key)
+    return set_xf_keys(spec, index, keys)
+
+
+def remove_xf_key(spec: SeqSpec, index: int, frame: int) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    s = spec.segs[index]
+    keys = [k for k in s.xf_keys if k.frame != int(frame)]
+    return set_xf_keys(spec, index, keys)
+
+
+def set_speed(spec: SeqSpec, index: int, speed: float) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    sp = round(max(0.05, min(20.0, float(speed))), 4)
+    segs = list(spec.segs)
+    segs[index] = dataclasses.replace(segs[index], speed=sp, time_keys=())
+    return _done(dataclasses.replace(spec, segs=tuple(segs)))
+
+
+def set_time_keys(spec: SeqSpec, index: int, keys: tuple[TimeKey, ...] | list[TimeKey]) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    s = spec.segs[index]
+    max_src = float(max(0, s.end - s.start))
+    norm = normalize_time_keys(keys, max_src=max_src)
+    segs = list(spec.segs)
+    segs[index] = dataclasses.replace(segs[index], time_keys=norm, speed=1.0 if norm else segs[index].speed)
+    return _done(dataclasses.replace(spec, segs=tuple(segs)))
+
+
+def upsert_time_key(spec: SeqSpec, index: int, key: TimeKey) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    s = spec.segs[index]
+    keys = [k for k in s.time_keys if k.out_frame != int(key.out_frame)]
+    keys.append(key)
+    return set_time_keys(spec, index, keys)
+
+
+def remove_time_key(spec: SeqSpec, index: int, out_frame: int) -> SeqSpec:
+    if not (0 <= index < len(spec.segs)):
+        raise ValueError(f"ブロック {index + 1} はありません")
+    s = spec.segs[index]
+    keys = [k for k in s.time_keys if k.out_frame != int(out_frame)]
+    return set_time_keys(spec, index, keys)
+
+
+def next_audio_uid(spec: SeqSpec) -> int:
+    return max((a.uid for a in spec.audio_clips), default=0) + 1
+
+
+def add_audio_clip(spec: SeqSpec, clip: AudioClipSpec) -> SeqSpec:
+    if any(a.uid == clip.uid for a in spec.audio_clips):
+        raise ValueError("オーディオクリップの番号(uid)が重複しています")
+    return _done(dataclasses.replace(spec, audio_clips=spec.audio_clips + (clip,)))
+
+
+def update_audio_clip(spec: SeqSpec, uid: int, **changes) -> SeqSpec:
+    bad = set(changes) - set(_AUDIO_EDIT_KEYS)
+    if bad:
+        raise ValueError(f"不明なオーディオ項目: {sorted(bad)}")
+    out = []
+    found = False
+    for a in spec.audio_clips:
+        if a.uid == uid:
+            out.append(dataclasses.replace(a, **changes))
+            found = True
+        else:
+            out.append(a)
+    if not found:
+        raise ValueError(f"オーディオクリップ {uid} はありません")
+    return _done(dataclasses.replace(spec, audio_clips=tuple(out)))
+
+
+def remove_audio_clip(spec: SeqSpec, uid: int) -> SeqSpec:
+    out = tuple(a for a in spec.audio_clips if a.uid != uid)
+    if len(out) == len(spec.audio_clips):
+        raise ValueError(f"オーディオクリップ {uid} はありません")
+    return _done(dataclasses.replace(spec, audio_clips=out))

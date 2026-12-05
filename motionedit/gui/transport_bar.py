@@ -212,6 +212,17 @@ class TransportBar(QFrame):
         self.source_btn.setChecked(False)
         self.source_btn.setToolTip("ソースモニターの表示切替")
 
+        self.audio_add_btn = QPushButton("♪ 音声")
+        self.audio_add_btn.setObjectName("barBtn")
+        self.audio_add_btn.setToolTip("タイムラインに音声トラック(WAV/MP3等)を追加")
+
+        self.audio_mute_btn = QPushButton("🔊")
+        self.audio_mute_btn.setObjectName("barBtn")
+        self.audio_mute_btn.setCheckable(True)
+        self.audio_mute_btn.setChecked(False)
+        self.audio_mute_btn.setFixedWidth(28)
+        self.audio_mute_btn.setToolTip("音声ミュート切替")
+
         self.mode_label = _ModeBadge()
 
         # ---- 下段右: ズーム ----
@@ -260,6 +271,8 @@ class TransportBar(QFrame):
         row2.addWidget(self.redo_btn)
         row2.addWidget(_vdivider())
         row2.addWidget(self.source_btn)
+        row2.addWidget(self.audio_add_btn)
+        row2.addWidget(self.audio_mute_btn)
         row2.addStretch(1)
         row2.addWidget(self.mode_label, 10)
         row2.addWidget(self.zoom_out_btn)
@@ -301,6 +314,9 @@ class TransportBar(QFrame):
         self.split_btn.setText(t("tb.split"))
         self.snap_btn.setText(t("tb.snap"))
         self.source_btn.setText(t("tb.source"))
+        self.audio_add_btn.setText(t("tb.audio_add"))
+        self.audio_add_btn.setToolTip(t("tb.audio_add_tip"))
+        self.audio_mute_btn.setToolTip(t("tb.audio_mute_tip"))
         self.fit_btn.setText(t("tb.fit"))
         cur = self.display_combo.currentData()
         self.display_combo.blockSignals(True)

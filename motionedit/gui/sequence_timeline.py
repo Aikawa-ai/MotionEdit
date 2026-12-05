@@ -26,12 +26,14 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from ..core import audio as aud
 from ..core import sequence as sq
 
 M = 12
 RULER_H = 22
 LANE_H = 16
 MIN_CLIP_H = 44
+AUDIO_H = 34
 PPF_MIN, PPF_MAX = 0.25, 48.0
 DRAG_START_PX = 4
 SNAP_PLAYHEAD_PX = 8.0   # 再生位置への吸着の許容
@@ -69,6 +71,7 @@ class ViewGeom:
     offset: int
     width: int
     height: int
+    has_audio: bool = False
 
     def x(self, d: float) -> float:
         return M + (d - self.scroll) * self.ppf
@@ -82,7 +85,17 @@ class ViewGeom:
 
     @property
     def clip_bottom(self) -> float:
+        if self.has_audio:
+            return max(self.clip_top + MIN_CLIP_H, self.height - AUDIO_H - 6)
         return max(self.height - 4, self.clip_top + MIN_CLIP_H)
+
+    @property
+    def audio_top(self) -> float:
+        return self.clip_bottom + 3.0
+
+    @property
+    def audio_bottom(self) -> float:
+        return max(self.audio_top + 18.0, float(self.height) - 3.0)
 
 
 @dataclass(frozen=True)
@@ -202,6 +215,10 @@ class SequenceTimeline(QWidget):
     gapRefused = Signal(str)          # すき間にできないつなぎ目を負に引こうとした(理由)
     viewChanged = Signal()
     markersChanged = Signal(object)   # dict[int, str] (表示フレーム → ラベル)
+    audioDropped = Signal(str, int)           # (audio_path, offset_frame)
+    audioMoved = Signal(int, int)             # (audio_uid, new_offset_frame)
+    audioContextRequested = Signal(int, QPoint)
+    audioSelected = Signal(int)               # audio_uid or -1
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -249,6 +266,12 @@ class SequenceTimeline(QWidget):
         # ホバー・ドラッグ HUD 用
         self._hover_zone = Zone("none", -1)
         self._drag_pos: QPointF | None = None
+        # オーディオトラック (A1)
+        self.audio_data: dict[str, aud.AudioData] = {}
+        self.fps: float = 30.0
+        self.sel_audio_uid: int | None = None
+        self._audio_drag: tuple[int, float, int] | None = None   # (uid, x0, offset0)
+        self._audio_drag_offset: int | None = None
 
     # ---------------------------------------------------------------- 設定
     def set_content(self, spec: sq.SeqSpec, lay: sq.Layout, labels: list[str], colors: list[QColor], *,
@@ -305,6 +328,11 @@ class SequenceTimeline(QWidget):
             key = os.path.normcase(os.path.abspath(path))
             norm[key] = {int(f): str(lbl) for f, lbl in mdict.items()}
         self.clip_markers = norm
+        self.update()
+
+    def set_audio_data(self, audio_map: dict[str, aud.AudioData], fps: float = 30.0) -> None:
+        self.audio_data = {sq.norm_path(k): v for k, v in (audio_map or {}).items()}
+        self.fps = max(1.0, float(fps))
         self.update()
 
     def set_selection(self, kind: str, index: int) -> None:
@@ -379,7 +407,50 @@ class SequenceTimeline(QWidget):
         self.scroll = max(lo, min(hi, self.scroll))
 
     def geom(self) -> ViewGeom:
-        return ViewGeom(self.ppf, self.scroll, self.offset, self.width(), self.height())
+        has_a = bool(self.spec.audio_clips)
+        return ViewGeom(self.ppf, self.scroll, self.offset, self.width(), self.height(), has_audio=has_a)
+
+    def _audio_rect(self, a: sq.AudioClipSpec, v: ViewGeom, offset_override: int | None = None) -> tuple[float, float]:
+        off = a.offset_frame if offset_override is None else offset_override
+        data = self.audio_data.get(sq.norm_path(a.path))
+        if data is not None:
+            dur_s = max(0.0, data.duration_sec - max(0.0, a.trim_in))
+            if a.trim_out is not None:
+                dur_s = min(dur_s, max(0.0, a.trim_out - max(0.0, a.trim_in)))
+            n_f = max(1.0, dur_s * self.fps)
+        else:
+            n_f = max(30.0, self.fps * 2.0)
+        d0 = off - v.offset
+        return v.x(d0 - 0.5), v.x(d0 + n_f - 0.5)
+
+    def _audio_hit(self, x: float, y: float) -> sq.AudioClipSpec | None:
+        v = self.geom()
+        if not v.has_audio or not (v.audio_top <= y <= v.audio_bottom):
+            return None
+        for a in reversed(self.spec.audio_clips):
+            xl, xr = self._audio_rect(a, v)
+            if xl <= x <= xr:
+                return a
+        return None
+
+    def _hit_keyframe_diamond(self, x: float, y: float) -> int | None:
+        """クリップ上のキーフレームダイヤ(Transform / Time)をクリックしたらその表示フレーム d を返す。"""
+        v = self.geom()
+        if not (v.clip_top <= y <= v.clip_bottom):
+            return None
+        y_kf = v.clip_bottom - 9.0
+        if abs(y - y_kf) > 7.5:
+            return None
+        for k, s in enumerate(self.spec.segs):
+            if not s.xf_keys and not s.time_keys:
+                continue
+            p0 = self.lay.pos[k] - self.offset
+            frames = {kf.frame for kf in s.xf_keys} | {tk.out_frame for tk in s.time_keys}
+            for f_loc in sorted(frames):
+                dx = abs(v.x(p0 + f_loc) - x)
+                if dx <= 6.0:
+                    return p0 + f_loc
+        return None
 
     def shown(self) -> tuple[sq.SeqSpec, sq.Layout]:
         if self._pv_lay is not None:
@@ -498,6 +569,13 @@ class SequenceTimeline(QWidget):
                 self.cancel_drag(emit=not quiet)
                 if not quiet:
                     return
+            ah = self._audio_hit(x, y)
+            if ah is not None:
+                self.sel_audio_uid = ah.uid
+                self.audioSelected.emit(ah.uid)
+                self.update()
+                self.audioContextRequested.emit(ah.uid, ev.globalPosition().toPoint())
+                return
             z = hit_test(self.lay, self.geom(), x, y)
             kind = {"pill": "joint", "gap": "joint", "body": "seg", "trim_in": "seg", "trim_out": "seg"}.get(z.kind, "none")
             if kind == "seg":
@@ -509,6 +587,23 @@ class SequenceTimeline(QWidget):
             return
         if ev.button() != Qt.LeftButton:
             return
+        ah = self._audio_hit(x, y)
+        if ah is not None:
+            self.sel_audio_uid = ah.uid
+            self.audioSelected.emit(ah.uid)
+            self._state = "audio_drag"
+            self._audio_drag = (ah.uid, x, ah.offset_frame)
+            self._audio_drag_offset = ah.offset_frame
+            self.setCursor(Qt.ClosedHandCursor)
+            self.update()
+            return
+        if self.sel_audio_uid is not None:
+            self.sel_audio_uid = None
+            self.audioSelected.emit(-1)
+        kf_d = self._hit_keyframe_diamond(x, y)
+        if kf_d is not None and self.tool == "select":
+            if self.n_out > 0:
+                self.frameChanged.emit(max(0, min(self.n_out - 1, kf_d)))
         z = hit_test(self.lay, self.geom(), x, y)
         if z.kind == "ruler":
             self._state = "scrub"
@@ -590,6 +685,18 @@ class SequenceTimeline(QWidget):
         if self._state == "scrub":
             self._scrub(x)
             return
+        if self._state == "audio_drag" and self._audio_drag is not None:
+            uid, x0, off0 = self._audio_drag
+            delta = int(round((x - x0) / self.ppf))
+            want = off0 + delta
+            v = self.geom()
+            cands = [(0, v.x(-self.offset - 0.5)), (self.frame + self.offset, v.x(self.frame - 0.5), True)]
+            for mf in self.markers:
+                cands.append((mf + self.offset, v.x(mf - 0.5), True))
+            self._audio_drag_offset = self._snap(want, cands, alt)
+            self._drag_pos = QPointF(x, y)
+            self.update()
+            return
         if self._state in ("marquee_pending", "marquee"):
             x0, y0, _x1, _y1, additive, base = self._marquee
             if self._state == "marquee_pending":
@@ -633,7 +740,18 @@ class SequenceTimeline(QWidget):
         st = self._state
         self._state = "idle"
         self.unsetCursor()
-        if st == "marquee_pending":
+        if st == "audio_drag":
+            if self._audio_drag is not None and self._audio_drag_offset is not None:
+                uid, _x0, off0 = self._audio_drag
+                new_off = self._audio_drag_offset
+                self._audio_drag = None
+                self._audio_drag_offset = None
+                if new_off != off0:
+                    self.audioMoved.emit(uid, new_off)
+            else:
+                self._audio_drag = None
+                self._audio_drag_offset = None
+        elif st == "marquee_pending":
             self._marquee = None
             if not (ev.modifiers() & Qt.ControlModifier):
                 self._select("none", -1)
@@ -712,7 +830,15 @@ class SequenceTimeline(QWidget):
         centers = [sum(block_rect(self.lay, v, i)) / 2 for i in range(len(self.lay.pos))]
         return sum(1 for c in centers if c < x)
 
+    def _drop_audio_paths(self, mime) -> list[str]:
+        if mime.hasUrls():
+            return [u.toLocalFile() for u in mime.urls() if aud.is_audio_path(u.toLocalFile())]
+        return []
+
     def dragEnterEvent(self, ev) -> None:
+        if self._drop_audio_paths(ev.mimeData()):
+            ev.acceptProposedAction()
+            return
         if self._drop_paths(ev.mimeData()):
             self._drop_dst = self._drop_index_at(ev.position().x())
             ev.acceptProposedAction()
@@ -721,6 +847,9 @@ class SequenceTimeline(QWidget):
         ev.ignore()
 
     def dragMoveEvent(self, ev) -> None:
+        if self._drop_audio_paths(ev.mimeData()):
+            ev.acceptProposedAction()
+            return
         if self._drop_paths(ev.mimeData()):
             dst = self._drop_index_at(ev.position().x())
             if dst != self._drop_dst:
@@ -737,6 +866,13 @@ class SequenceTimeline(QWidget):
         super().dragLeaveEvent(ev)
 
     def dropEvent(self, ev) -> None:
+        apaths = self._drop_audio_paths(ev.mimeData())
+        if apaths:
+            drop_f = max(0, self.geom().d(ev.position().x()) + self.offset)
+            for ap in apaths:
+                self.audioDropped.emit(ap, drop_f)
+            ev.acceptProposedAction()
+            return
         paths = self._drop_paths(ev.mimeData())
         dst = self._drop_index_at(ev.position().x()) if paths else None
         self._drop_dst = None
@@ -786,6 +922,8 @@ class SequenceTimeline(QWidget):
         self._finish_preview()
         self._reorder = None
         self._marquee = None
+        self._audio_drag = None
+        self._audio_drag_offset = None
         self._press = None
         self._snap_x = None
         self._drag_pos = None
@@ -975,6 +1113,10 @@ class SequenceTimeline(QWidget):
         if not self.dragging:
             return None
         st = self._state
+        if st == "audio_drag" and self._audio_drag is not None and self._audio_drag_offset is not None:
+            off = self._audio_drag_offset
+            sec = off / max(1.0, self.fps)
+            return f"Audio: {off:+d}f ({sec:+.2f}s)"
         if st == "trim_out" and self._pv_value is not None and self._press is not None:
             k, _s, e = self._pv_value
             delta = e - self._press[2].segs[k].end
@@ -1139,9 +1281,14 @@ class SequenceTimeline(QWidget):
                     text_xr = min(text_xr, bx0 - 5.0)
             inner_w = max(0.0, text_xr - text_xl)
 
-            # 長さバッジ (右上)
-            dur_frames = s.end - s.start + 1
-            dur_txt = f"{dur_frames}f"
+            # 長さバッジ + タイムリマップ/速度バッジ (右上)
+            dur_frames = lay.length[k]
+            if s.time_keys:
+                dur_txt = f"⏱ {dur_frames}f"
+            elif abs(float(s.speed) - 1.0) > 1e-6:
+                dur_txt = f"{s.speed:g}x · {dur_frames}f"
+            else:
+                dur_txt = f"{dur_frames}f"
             p.setFont(badge_font)
             fm_badge = p.fontMetrics()
             badge_w = fm_badge.horizontalAdvance(dur_txt) + 10
@@ -1211,6 +1358,45 @@ class SequenceTimeline(QWidget):
                                 p.setBrush(_MARKER_COLOR)
                                 p.drawPolygon(diamond)
                     p.restore()
+
+            # キーフレームダイヤ (Transform=ゴールド / Time Remap=シアン)
+            if s.xf_keys or s.time_keys:
+                p.save()
+                p.setClipPath(clip_path)
+                ky = rect.bottom() - 7.0
+                if s.xf_keys:
+                    # キー間を結ぶ細いライン
+                    kf_xs = [v.x(lay.pos[k] + kf.frame - self.offset) for kf in s.xf_keys]
+                    if len(kf_xs) >= 2:
+                        p.setPen(QPen(QColor(251, 191, 36, 150), 1.2))
+                        p.drawLine(QPointF(kf_xs[0], ky), QPointF(kf_xs[-1], ky))
+                    for kx in kf_xs:
+                        if xl + 1.0 <= kx <= xr - 1.0:
+                            r = 4.2
+                            dm = QPolygonF([
+                                QPointF(kx, ky - r), QPointF(kx + r, ky),
+                                QPointF(kx, ky + r), QPointF(kx - r, ky),
+                            ])
+                            p.setPen(QPen(QColor("#78350f"), 0.9))
+                            p.setBrush(QColor("#fbbf24"))
+                            p.drawPolygon(dm)
+                if s.time_keys:
+                    tky = ky - (8.0 if s.xf_keys else 0.0)
+                    tk_xs = [v.x(lay.pos[k] + tk.out_frame - self.offset) for tk in s.time_keys]
+                    if len(tk_xs) >= 2:
+                        p.setPen(QPen(QColor(56, 189, 248, 150), 1.2))
+                        p.drawLine(QPointF(tk_xs[0], tky), QPointF(tk_xs[-1], tky))
+                    for kx in tk_xs:
+                        if xl + 1.0 <= kx <= xr - 1.0:
+                            r = 4.0
+                            dm = QPolygonF([
+                                QPointF(kx, tky - r), QPointF(kx + r, tky),
+                                QPointF(kx, tky + r), QPointF(kx - r, tky),
+                            ])
+                            p.setPen(QPen(QColor("#0c4a6e"), 0.9))
+                            p.setBrush(QColor("#38bdf8"))
+                            p.drawPolygon(dm)
+                p.restore()
 
         # トランジション(ブレンド)・通し編集・すき間区間
         p.setFont(meta_font)
@@ -1495,16 +1681,97 @@ class SequenceTimeline(QWidget):
                         p.setPen(QColor("#062c22"))
                         p.drawText(lrect, Qt.AlignCenter, mlabel)
 
+        # オーディオトラック (A1) 描画
+        play_bot = v.audio_bottom if v.has_audio else bot
+        if v.has_audio:
+            atop, abot = v.audio_top, v.audio_bottom
+            ah = max(16.0, abot - atop)
+            p.fillRect(QRectF(0, atop - 2.0, w, ah + 5.0), QColor("#15181e"))
+            p.setPen(QPen(QColor("#2b303c"), 1.0))
+            p.drawLine(QPointF(0, atop - 1.5), QPointF(w, atop - 1.5))
+
+            for a in spec.audio_clips:
+                off_ov = self._audio_drag_offset if (self._audio_drag is not None and self._audio_drag[0] == a.uid) else None
+                axl, axr = self._audio_rect(a, v, offset_override=off_ov)
+                aw = max(4.0, axr - axl)
+                arect = QRectF(axl, atop + 1.0, aw, ah - 2.0)
+                if arect.right() < 0 or arect.left() > w:
+                    continue
+                apath = QPainterPath()
+                apath.addRoundedRect(arect, 4.0, 4.0)
+                p.save()
+                p.setClipPath(apath)
+                bg_a = QColor("#29303d") if a.muted else QColor("#12352c")
+                accent_a = QColor("#64748b") if a.muted else QColor("#10b981")
+                wave_col = QColor(148, 163, 184, 110) if a.muted else QColor(52, 211, 153, 185)
+                p.fillRect(arect, bg_a)
+                p.fillRect(QRectF(axl, arect.top(), aw, 2.5), accent_a)
+
+                # 波形バーを描画
+                adata = self.audio_data.get(sq.norm_path(a.path))
+                if adata is not None and adata.n_samples > 0:
+                    vis_l = max(arect.left(), 0.0)
+                    vis_r = min(arect.right(), float(w))
+                    vis_w = vis_r - vis_l
+                    if vis_w >= 2.0:
+                        n_bins = max(2, min(int(vis_w / 2.0), 600))
+                        # 可視範囲のクリップ内時刻 [t0, t1]
+                        off_cur = a.offset_frame if off_ov is None else off_ov
+                        t_in = max(0.0, a.trim_in)
+                        t0 = t_in + ((vis_l - axl) / max(1e-6, self.ppf)) / self.fps
+                        t1 = t_in + ((vis_r - axl) / max(1e-6, self.ppf)) / self.fps
+                        peaks = adata.peaks(t0, t1, n_bins)
+                        cy = arect.center().y() + 3.0
+                        max_amp = max(3.0, (arect.height() - 10.0) * 0.5)
+                        bar_w = vis_w / float(n_bins)
+                        p.setPen(QPen(wave_col, max(1.0, min(2.0, bar_w * 0.7))))
+                        for bi, pk in enumerate(peaks):
+                            bh = max(1.0, float(pk) * max_amp * min(1.5, a.volume))
+                            bx = vis_l + (bi + 0.5) * bar_w
+                            p.drawLine(QPointF(bx, cy - bh), QPointF(bx, cy + bh))
+
+                # オーディオクリップ名 & ミュート表示
+                p.setFont(badge_font)
+                aname = os.path.basename(a.path)
+                if a.muted:
+                    aname = f"🔇 {aname}"
+                elif abs(a.volume - 1.0) > 0.01:
+                    aname = f"♪ {aname} ({int(round(a.volume * 100))}%)"
+                else:
+                    aname = f"♪ {aname}"
+                tx0 = max(arect.left() + 6.0, 26.0)
+                tavail = int(min(arect.right() - 4.0, float(w) - 4.0) - tx0)
+                if tavail > 16:
+                    p.setPen(QColor("#cbd5e1") if a.muted else QColor("#d1fae5"))
+                    p.drawText(QRectF(tx0, arect.top() + 2.5, tavail, 13.0), Qt.AlignLeft | Qt.AlignVCenter,
+                               p.fontMetrics().elidedText(aname, Qt.ElideMiddle, tavail))
+                p.restore()
+
+                # 外枠
+                is_asel = self.sel_audio_uid == a.uid
+                p.setPen(QPen(QColor("#34d399") if is_asel else QColor("#1f4d3f"), 1.6 if is_asel else 1.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(arect, 4.0, 4.0)
+
+            # 左端の A1 トラックバッジ
+            a1_rect = QRectF(3.0, atop + 4.0, 20.0, 15.0)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(16, 185, 129, 190))
+            p.drawRoundedRect(a1_rect, 3.0, 3.0)
+            p.setFont(badge_font)
+            p.setPen(QColor("#052e16"))
+            p.drawText(a1_rect, Qt.AlignCenter, "A1")
+
         # 吸着の線
         if self._snap_x is not None:
             p.setPen(QPen(QColor("#facc15"), 1.2))
-            p.drawLine(QPointF(self._snap_x, 0), QPointF(self._snap_x, bot))
+            p.drawLine(QPointF(self._snap_x, 0), QPointF(self._snap_x, play_bot))
 
         # 再生ヘッド (ルーラー下段の五角形キャップ + シャープな 1.5px 縦線; 上段の数字を隠さない)
-        if lay.n_frames:
+        if lay.n_frames or v.has_audio:
             x = v.x(self.frame)
             p.setPen(QPen(_PLAYHEAD_COLOR, 1.5))
-            p.drawLine(QPointF(x, RULER_H - 1), QPointF(x, bot))
+            p.drawLine(QPointF(x, RULER_H - 1), QPointF(x, play_bot))
             cap = QPolygonF([
                 QPointF(x - 5.5, RULER_H - 10.5),
                 QPointF(x + 5.5, RULER_H - 10.5),

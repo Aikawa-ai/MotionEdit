@@ -16,7 +16,8 @@ from dataclasses import dataclass, field
 
 from .. import __version__
 from .gen import GenResult, GenStore
-from .sequence import Junction, Seg, SeqSpec, validate
+from .keyframes import TimeKey, TransformKey
+from .sequence import AudioClipSpec, Junction, Seg, SeqSpec, validate
 
 FORMAT = "motionedit-project"
 VERSION = 1
@@ -108,10 +109,28 @@ def save_project(path: str, spec: SeqSpec, *, gens: GenStore | None = None, rena
                 "start": s.start,
                 "end": s.end,
                 **({k: getattr(s, k) for k in ("tx", "ty", "tz", "rx", "ry", "rz") if abs(getattr(s, k)) > 1e-9}),
+                **({"speed": float(s.speed)} if abs(float(s.speed) - 1.0) > 1e-6 else {}),
+                **({"xf_keys": [dataclasses.asdict(kf) for kf in s.xf_keys]} if s.xf_keys else {}),
+                **({"time_keys": [dataclasses.asdict(tk) for tk in s.time_keys]} if s.time_keys else {}),
             }
             for s in spec.segs
         ],
         "junctions": junctions,
+        **({
+            "audio_clips": [
+                {
+                    "uid": a.uid,
+                    "path": os.path.abspath(a.path).replace("\\", "/"),
+                    "relpath": _rel(os.path.abspath(a.path), base),
+                    "offset_frame": int(a.offset_frame),
+                    "trim_in": float(a.trim_in),
+                    "trim_out": None if a.trim_out is None else float(a.trim_out),
+                    "volume": float(a.volume),
+                    "muted": bool(a.muted),
+                }
+                for a in spec.audio_clips
+            ]
+        } if spec.audio_clips else {}),
         "settings": {"easing": spec.easing, "root_bone": spec.root_bone, "hip_height": spec.hip_height,
                      "rename_takes": bool(rename_takes),
                      "loop": {"enabled": spec.loop_enabled, "blend": spec.loop_blend, "root": spec.loop_root}},
@@ -156,20 +175,55 @@ def load_project(path: str) -> ProjectData:
         segs, seg_media = [], []
         for e in doc["segments"]:
             m = byid[e["media"]]
+            xf_keys = tuple(
+                TransformKey(
+                    frame=int(k["frame"]),
+                    tx=float(k.get("tx", 0.0)), ty=float(k.get("ty", 0.0)), tz=float(k.get("tz", 0.0)),
+                    rx=float(k.get("rx", 0.0)), ry=float(k.get("ry", 0.0)), rz=float(k.get("rz", 0.0)),
+                    easing=str(k.get("easing", "linear")),
+                )
+                for k in (e.get("xf_keys") or ())
+            )
+            time_keys = tuple(
+                TimeKey(
+                    out_frame=int(k["out_frame"]),
+                    src_frame=float(k["src_frame"]),
+                    easing=str(k.get("easing", "linear")),
+                )
+                for k in (e.get("time_keys") or ())
+            )
             segs.append(Seg(
                 int(e["uid"]), m["path"].replace("/", os.sep), int(e["start"]), int(e["end"]),
                 int(m.get("frames") or (int(e["end"]) + 1)),
                 float(e.get("tx", 0.0)), float(e.get("ty", 0.0)), float(e.get("tz", 0.0)),
                 float(e.get("rx", 0.0)), float(e.get("ry", 0.0)), float(e.get("rz", 0.0)),
+                float(e.get("speed", 1.0)), xf_keys, time_keys,
             ))
             seg_media.append(m["id"])
+        audio_clips = []
+        base = os.path.dirname(path)
+        for a in (doc.get("audio_clips") or ()):
+            ap = str(a["path"]).replace("/", os.sep)
+            if a.get("relpath"):
+                rel_cand = os.path.normpath(os.path.join(base, a["relpath"]))
+                if os.path.isfile(rel_cand):
+                    ap = rel_cand
+            audio_clips.append(AudioClipSpec(
+                uid=int(a["uid"]),
+                path=ap,
+                offset_frame=int(a.get("offset_frame", 0)),
+                trim_in=float(a.get("trim_in", 0.0)),
+                trim_out=None if a.get("trim_out") is None else float(a["trim_out"]),
+                volume=float(a.get("volume", 1.0)),
+                muted=bool(a.get("muted", False)),
+            ))
         names = {f.name for f in dataclasses.fields(Junction)}
         joints = tuple(Junction(**{k: v for k, v in j.items() if k in names}) for j in doc["junctions"])
         st = doc.get("settings", {})
         lp = st.get("loop", {})
         spec = SeqSpec(tuple(segs), joints, st.get("easing", "smoothstep"), st.get("root_bone"),
                        bool(st.get("hip_height", True)), bool(lp.get("enabled", False)), int(lp.get("blend", 10)),
-                       lp.get("root", "inplace"))
+                       lp.get("root", "inplace"), tuple(audio_clips))
     except (KeyError, TypeError, ValueError) as e:
         raise ProjectError(f"プロジェクトの内容が壊れています: {e}") from e
     gens = GenStore()
@@ -240,7 +294,7 @@ def build_spec(data: ProjectData, paths: dict[str, str], frames: dict[str, int])
         n = frames[mid]
         start = max(0, min(s.start, n - 1))
         end = max(start, min(s.end, n - 1))
-        segs.append(Seg(s.uid, os.path.abspath(paths[mid]), start, end, n))
+        segs.append(dataclasses.replace(s, path=os.path.abspath(paths[mid]), start=start, end=end, src_frames=n))
         keep.append(k)
     joints = []
     for a, b in zip(keep, keep[1:]):

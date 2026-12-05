@@ -797,6 +797,127 @@ def apply_clip_transform(clip: MotionClip, tx: float = 0.0, ty: float = 0.0, tz:
     return out
 
 
+def apply_clip_transform_curves(clip: MotionClip, xf_curve: np.ndarray, *,
+                                root_bone: str | None = None) -> MotionClip:
+    """クリップのルートにフレームごとの 3D 位置・回転カーブ [F, 6](tx,ty,tz m / rx,ry,rz °)を適用する。"""
+    arr = np.asarray(xf_curve, dtype=np.float64)
+    if arr.shape != (clip.n_frames, 6):
+        raise ValueError(f"xf_curve の形状が不正です: {arr.shape} (期待: {(clip.n_frames, 6)})")
+    if float(np.abs(arr).max()) < 1e-12:
+        return clip
+    out = clip.copy()
+    sk = clip.skeleton
+    ra = find_root_bone(clip, root_bone)
+    if ra < 0:
+        return out
+    F = clip.n_frames
+    inv_scale = 100.0 / float(sk.unit_scale)
+    tx, ty, tz = arr[:, 0], arr[:, 1], arr[:, 2]
+    rx, ry, rz = np.radians(arr[:, 3]), np.radians(arr[:, 4]), np.radians(arr[:, 5])
+    dy_s = ty * (-1.0 if sk.up_sign < 0 else 1.0)
+    if sk.up_axis == 1:
+        d = np.stack([tx, dy_s, tz], axis=-1) * inv_scale
+        ax_x = np.array([1.0, 0.0, 0.0])
+        ax_y = np.array([0.0, 1.0, 0.0])
+        ax_z = np.array([0.0, 0.0, 1.0])
+    elif sk.up_axis == 2:
+        d = np.stack([tx, -tz, dy_s], axis=-1) * inv_scale
+        ax_x = np.array([1.0, 0.0, 0.0])
+        ax_y = np.array([0.0, 0.0, 1.0])
+        ax_z = np.array([0.0, -1.0, 0.0])
+    else:
+        d = np.stack([dy_s, -tx, tz], axis=-1) * inv_scale
+        ax_x = np.array([0.0, -1.0, 0.0])
+        ax_y = np.array([1.0, 0.0, 0.0])
+        ax_z = np.array([0.0, 0.0, 1.0])
+    if sk.up_sign < 0:
+        ax_y = -ax_y
+
+    def _batch_axis_quat(axis: np.ndarray, angles: np.ndarray) -> np.ndarray:
+        half = 0.5 * angles
+        c = np.cos(half)
+        s = np.sin(half)
+        q = np.empty((F, 4), dtype=np.float64)
+        q[:, 0] = c
+        q[:, 1] = axis[0] * s
+        q[:, 2] = axis[1] * s
+        q[:, 3] = axis[2] * s
+        return q
+
+    q_off = quat_mul(quat_mul(_batch_axis_quat(ax_y, ry), _batch_axis_quat(ax_x, rx)), _batch_axis_quat(ax_z, rz))
+
+    qp, tp = _parent_world(clip, ra)
+    pw = quat_rotate(qp, clip.t[:, ra]) + tp
+    c = pw[0].copy()
+    pw2 = quat_rotate(q_off, pw - c) + c + d
+    out.t[:, ra] = quat_rotate(quat_conj(qp), pw2 - tp)
+    rq = euler_to_quat(clip.r[:, ra], sk.rot_order[ra])
+    g = _g_from_rq(sk, ra, rq)
+    qw2 = quat_mul(q_off, quat_mul(qp, g))
+    rq2 = _rq_from_g(sk, ra, quat_mul(quat_conj(qp), qw2))
+    out.r[:, ra] = unroll_euler(quat_to_euler(rq2, sk.rot_order[ra]), sk.rot_order[ra], None)
+    for ax in range(3):
+        if not out.animated[ra, 0, ax] and np.abs(out.t[:, ra, ax] - sk.rest_t[ra, ax]).max() > _STATIC_TOL[0]:
+            out.animated[ra, 0, ax] = True
+        if not out.animated[ra, 1, ax] and np.abs(out.r[:, ra, ax] - sk.rest_r[ra, ax]).max() > _STATIC_TOL[1]:
+            out.animated[ra, 1, ax] = True
+    return out
+
+
+def resample_clip_time(clip: MotionClip, src_frames: np.ndarray) -> MotionClip:
+    """素材フレーム位置の配列 src_frames [F_out] (小数可) でクリップを時間リサンプリングする。
+
+    T・S・extras は線形補間、回転はクォータニオン SLERP + オイラー連続化。
+    """
+    sf = np.asarray(src_frames, dtype=np.float64)
+    if sf.ndim != 1 or sf.size == 0:
+        raise ValueError("src_frames は 1 次元の空でない配列にしてください")
+    n_in = clip.n_frames
+    F_out = int(sf.size)
+    # 恒等リサンプリングならそのままコピーせず返す
+    if F_out == n_in and np.allclose(sf, np.arange(n_in, dtype=np.float64), atol=1e-9):
+        return clip
+    sf_c = np.clip(sf, 0.0, float(max(0, n_in - 1)))
+    i0 = np.floor(sf_c).astype(np.int64)
+    i1 = np.minimum(i0 + 1, n_in - 1)
+    alpha = (sf_c - i0).astype(np.float64)
+    a3 = alpha[:, None, None]
+
+    t = (1.0 - a3) * clip.t[i0] + a3 * clip.t[i1]
+    s = (1.0 - a3) * clip.s[i0] + a3 * clip.s[i1]
+
+    sk = clip.skeleton
+    B = sk.n_bones
+    r = np.empty((F_out, B, 3), dtype=np.float64)
+    for order in set(sk.rot_order):
+        cols = [i for i in range(B) if sk.rot_order[i] == order]
+        q0 = euler_to_quat(clip.r[i0][:, cols], order)
+        q1 = euler_to_quat(clip.r[i1][:, cols], order)
+        q = slerp(q0, q1, np.broadcast_to(alpha[:, None], (F_out, len(cols))))
+        e = quat_to_euler(q, order)
+        r[:, cols] = unroll_euler(e, order, None)
+
+    extras = [
+        ExtraChannel(e.key, (1.0 - alpha) * e.values[i0] + alpha * e.values[i1], e.curve_id)
+        for e in clip.extras
+    ]
+    return MotionClip(
+        skeleton=sk,
+        fps=clip.fps,
+        t=t,
+        r=r,
+        s=s,
+        animated=clip.animated.copy(),
+        curve_ids=clip.curve_ids.copy(),
+        extras=extras,
+        source_path=clip.source_path,
+        root_index=clip.root_index,
+        warnings=list(clip.warnings),
+        input_paths=list(clip.input_paths),
+        loop=None,
+    )
+
+
 def align_clip_to(a: MotionClip, b: MotionClip, *, blend_frames: int, align: str,
                   root_bone: str | None = None) -> MotionClip:
     """concat の位置合わせだけを実行して b を配置した写しを返す(オフセット加算前の基準位置を作る)。"""

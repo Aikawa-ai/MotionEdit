@@ -25,7 +25,7 @@ from ..core import keyframes as kf_mod
 from ..core import sequence as sq
 from ..core.errors import MotionEditError
 from ..core.motion import MotionClip, is_motion_path, load_clip
-from ..core.ops import ALIGN_MODES, check_compatible
+from ..core.ops import ALIGN_MODES, check_compatible, match_clip_to
 from . import i18n
 from .audio_player import AudioPlayer
 from .bone_tree import BoneTree
@@ -1223,7 +1223,9 @@ class MainWindow(QMainWindow, GapMixin):
         try:
             clip = self._load_media(p)
             if self.spec.segs:
-                self._check_compat(self.media[self.spec.segs[0].path], clip)
+                head = self.media[self.spec.segs[0].path]
+                self._check_compat(head, clip)
+                clip = self._match_media_to_head(p, head, clip)
         except MotionEditError as e:
             if not had:
                 self.media.pop(p, None)
@@ -1331,6 +1333,17 @@ class MainWindow(QMainWindow, GapMixin):
         check_compatible(first, other, self.spec.root_bone)
         self._compat_ok.add(key)
 
+    def _match_media_to_head(self, path: str, head: MotionClip, clip: MotionClip) -> MotionClip:
+        """追加クリップの単位系・FPS が先頭クリップと違う場合、先頭に合わせて自動変換する。"""
+        matched, notes = match_clip_to(clip, head)
+        if notes:
+            self.media[path] = matched
+            if path in self.bin_marks:
+                self.bin_marks[path] = (0, matched.n_frames - 1)
+            self._compat_ok.add((id(head), id(matched), self.spec.root_bone))
+            self.statusBar().showMessage(f"{os.path.basename(path)}: " + " / ".join(notes), 6000)
+        return matched
+
     def add_file(self, path: str) -> bool:
         return self.add_files([path]) > 0
 
@@ -1350,12 +1363,14 @@ class MainWindow(QMainWindow, GapMixin):
             try:
                 clip = self._load_media(path)
                 if new.segs:
+                    head = self.media[new.segs[0].path]
                     try:
-                        self._check_compat(self.media[new.segs[0].path], clip)
+                        self._check_compat(head, clip)
                     except MotionEditError:
                         if not had:
                             self.media.pop(path, None)
                         raise
+                    clip = self._match_media_to_head(path, head, clip)
             except MotionEditError as e:
                 QMessageBox.warning(self, "追加できません", f"{os.path.basename(path)}\n\n{e}")
                 continue
@@ -2959,6 +2974,8 @@ class MainWindow(QMainWindow, GapMixin):
             try:
                 for s in spec.segs[1:]:
                     check_compatible(head, media[s.path], spec.root_bone)
+                    matched, _notes = match_clip_to(media[s.path], head)
+                    media[s.path] = matched
             except MotionEditError as e:
                 self._proj_warn("プロジェクトを開けません", str(e))
                 return False

@@ -1,6 +1,7 @@
 """カット・連結・ブレンド・位置合わせ(設計書 §4.4〜4.8)。"""
 from __future__ import annotations
 
+import dataclasses
 import os
 
 import numpy as np
@@ -102,9 +103,13 @@ def check_compatible(a: MotionClip, b: MotionClip, root_bone: str | None = None)
     if axes_a != axes_b:
         raise IncompatibleSkeletonError(f"座標軸の設定が違います: {na} {axes_a} / {nb} {axes_b}")
     if abs(sa.unit_scale - sb.unit_scale) > 1e-9:
-        raise IncompatibleSkeletonError(f"単位が違います: {na} {sa.unit_scale} / {nb} {sb.unit_scale}")
+        if sa.unit_scale <= 0 or sb.unit_scale <= 0:
+            raise IncompatibleSkeletonError(f"単位が不正です: {na} {sa.unit_scale} / {nb} {sb.unit_scale}")
+        warnings.append(f"単位を自動変換します: {nb} ({sb.unit_scale:g} → {sa.unit_scale:g})")
     if abs(a.fps - b.fps) > 1e-6:
-        raise IncompatibleSkeletonError(f"フレームレートが違います: {na} {a.fps:g} fps / {nb} {b.fps:g} fps")
+        if a.fps <= 0 or b.fps <= 0:
+            raise IncompatibleSkeletonError(f"フレームレートが不正です: {na} {a.fps:g} fps / {nb} {b.fps:g} fps")
+        warnings.append(f"フレームレートを自動変換します: {nb} ({b.fps:g} → {a.fps:g} fps)")
 
     for i in range(sa.n_bones):
         if sa.kinds[i] != "LimbNode" and a.animated[i].any() and sa.names[i] not in ib:
@@ -121,11 +126,15 @@ def check_compatible(a: MotionClip, b: MotionClip, root_bone: str | None = None)
     if ra >= 0 and rb >= 0:
         anc_a = [sa.names[i] for i in sa.ancestors(ra)]
         anc_b = [sb.names[i] for i in sb.ancestors(rb)]
-        if anc_a != anc_b:
-            raise IncompatibleSkeletonError(f"ルート {sa.names[ra]} の祖先が違います: {anc_a} / {anc_b}")
         Ma = _ancestor_local_mats(a, ra)
         Mb = _ancestor_local_mats(b, rb)
-        if Ma.shape[1]:
+        if anc_a != anc_b:
+            eye = np.eye(4, dtype=np.float64)
+            da = float(np.abs(Ma - eye).max()) if Ma.shape[1] else 0.0
+            db = float(np.abs(Mb - eye).max()) if Mb.shape[1] else 0.0
+            if max(da, db) > 1e-4:
+                raise IncompatibleSkeletonError(f"ルート {sa.names[ra]} の祖先が違います: {anc_a} / {anc_b}")
+        elif Ma.shape[1]:
             ref = Ma[0]
             d = max(np.abs(Ma - ref).max(), np.abs(Mb - ref).max())
             if d > 1e-4:
@@ -326,13 +335,14 @@ def concat(a: MotionClip, b: MotionClip, *, blend_frames: int = 0, align: str = 
     順序: 載せ替え(§4.4)→ 腰の高さの補正(§11.4)→ 位置合わせ(§4.6, §11.3)→ ブレンド(§4.8)。
     """
     N = _as_int(blend_frames, "ブレンドのフレーム数")
+    b, conv_notes = match_clip_to(b, a)
     nA, nB = a.n_frames, b.n_frames
     if not (0 <= N <= min(nA, nB) - 1):
         raise ValueError(f"ブレンドのフレーム数 {N} は不正です(0〜{min(nA, nB) - 1})")
     if align not in ALIGN_MODES:
         raise ValueError(f"位置合わせの指定が不正です: {align}({' / '.join(ALIGN_MODES)})")
     w = blend_weights(N, easing)
-    warnings = list(a.warnings) + check_compatible(a, b, root_bone)
+    warnings = list(a.warnings) + conv_notes + check_compatible(a, b, root_bone)
     sa = a.skeleton
     Ba = sa.n_bones
     ib = b.skeleton.index_map()
@@ -916,6 +926,58 @@ def resample_clip_time(clip: MotionClip, src_frames: np.ndarray) -> MotionClip:
         input_paths=list(clip.input_paths),
         loop=None,
     )
+
+
+def convert_clip_units(clip: MotionClip, target_unit_scale: float) -> MotionClip:
+    """クリップの単位系(unit_scale: 1.0=cm, 100.0=m 等)を target_unit_scale へ変換した写しを返す。"""
+    target = float(target_unit_scale)
+    cur = float(clip.skeleton.unit_scale)
+    if target <= 0.0 or cur <= 0.0 or abs(cur - target) <= 1e-9:
+        return clip
+    factor = cur / target
+    sk2 = dataclasses.replace(
+        clip.skeleton,
+        rest_t=clip.skeleton.rest_t * factor,
+        unit_scale=target,
+    )
+    out = clip.copy()
+    out.skeleton = sk2
+    out.t = out.t * factor
+    return out
+
+
+def resample_clip_fps(clip: MotionClip, target_fps: float) -> MotionClip:
+    """クリップのフレームレートを target_fps へ SLERP リサンプリングした写しを返す。"""
+    tfps = float(target_fps)
+    cfps = float(clip.fps)
+    if tfps <= 0.0 or cfps <= 0.0 or abs(cfps - tfps) <= 1e-6:
+        return clip
+    if clip.n_frames <= 1:
+        out = clip.copy()
+        out.fps = tfps
+        return out
+    dur = (clip.n_frames - 1) / cfps
+    n_out = max(2, int(round(dur * tfps)) + 1)
+    src_frames = np.linspace(0.0, float(clip.n_frames - 1), n_out, dtype=np.float64)
+    out = resample_clip_time(clip, src_frames)
+    out.fps = tfps
+    return out
+
+
+def match_clip_to(clip: MotionClip, ref: MotionClip) -> tuple[MotionClip, list[str]]:
+    """clip の単位系と FPS を ref に自動変換する。変更がなければ元の clip をそのまま返す。"""
+    notes: list[str] = []
+    out = clip
+    if abs(out.skeleton.unit_scale - ref.skeleton.unit_scale) > 1e-9:
+        old_u = out.skeleton.unit_scale
+        out = convert_clip_units(out, ref.skeleton.unit_scale)
+        notes.append(f"単位を自動変換しました ({old_u:g} → {ref.skeleton.unit_scale:g})")
+    if abs(out.fps - ref.fps) > 1e-6:
+        old_f = out.fps
+        old_n = out.n_frames
+        out = resample_clip_fps(out, ref.fps)
+        notes.append(f"FPS を自動変換しました ({old_f:g} → {ref.fps:g} fps, {old_n} → {out.n_frames} f)")
+    return out, notes
 
 
 def align_clip_to(a: MotionClip, b: MotionClip, *, blend_frames: int, align: str,

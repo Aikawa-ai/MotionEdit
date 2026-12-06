@@ -103,6 +103,39 @@ class TestBvhSupport(unittest.TestCase):
             w.undo_stack.setClean()
             w.close()
 
+    def test_auto_unit_and_fps_conversion_between_fbx_and_bvh(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src_bvh = os.path.join(td, "bvh_120_cm.bvh")
+            # 120 fps, cm (unit_scale=1.0), 9 frames (= 8/120 = 1/15 s -> 30fps で 3 フレーム)
+            bvh_text = _SAMPLE_BVH.replace("Frames: 5", "Frames: 9").replace("Frame Time: 0.0333333", "Frame Time: 0.00833333")
+            extra_rows = "\n".join([
+                "0 0 0 0 0 0  10 95 0 0 25 0  0 55 0   0 0 28",
+                "0 0 0 0 0 0  12 95 0 0 30 0  0 60 0   0 0 30",
+                "0 0 0 0 0 0  14 95 0 0 35 0  0 65 0   0 0 32",
+                "0 0 0 0 0 0  16 95 0 0 40 0  0 70 0   0 0 35",
+            ]) + "\n"
+            with open(src_bvh, "w", encoding="utf-8") as f:
+                f.write(bvh_text + extra_rows)
+
+            clip_bvh = load_clip(src_bvh)
+            self.assertAlmostEqual(clip_bvh.fps, 120.0, places=2)
+            self.assertEqual(clip_bvh.skeleton.unit_scale, 1.0)
+
+            # メートル単位 (unit_scale=100.0)・30 fps・Root ラッパー無しの参照クリップを作成
+            clip_m30 = ops.convert_clip_units(ops.resample_clip_fps(clip_bvh, 30.0), 100.0)
+            self.assertAlmostEqual(clip_m30.fps, 30.0, places=2)
+            self.assertEqual(clip_m30.skeleton.unit_scale, 100.0)
+            self.assertEqual(clip_m30.n_frames, 3)
+
+            # 単位(100.0 vs 1.0)と FPS(30 vs 120)が違っても自動変換して連結できる
+            merged = ops.concat(clip_m30, clip_bvh, blend_frames=1, align="position")
+            self.assertEqual(merged.skeleton.unit_scale, 100.0)
+            self.assertAlmostEqual(merged.fps, 30.0, places=2)
+            self.assertEqual(merged.n_frames, 5)
+            pts, _ = fk(merged)
+            # Hips の高さがメートル単位 (0.95m) に揃っていること
+            self.assertAlmostEqual(float(pts[-1, 1, 1]), 0.95, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

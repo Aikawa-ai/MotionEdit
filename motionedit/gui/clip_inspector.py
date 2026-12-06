@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QComboBox,
@@ -27,6 +27,96 @@ _AXIS_COLORS = {
     "Y": ("#22c55e", "#17291f"),   # 緑
     "Z": ("#3b82f6", "#182436"),   # 青
 }
+
+_KF_ICON_BTN_CSS = (
+    "QPushButton { background-color: #242832; color: #cbd5e1; border: 1px solid #323742;"
+    " border-radius: 4px; padding: 0px; }"
+    "QPushButton:hover { background-color: #2e3442; border-color: #4b5563; }"
+    "QPushButton:disabled { background-color: #191c22; border-color: #262a33; }"
+)
+
+
+def _make_kf_icon(kind: str, color: str = "#cbd5e1", disabled: bool = False) -> QIcon:
+    """キーフレーム操作ボタン用のくっきりしたベクターアイコンを生成する。"""
+    sz = 16
+    dpr = 2
+    pm = QPixmap(sz * dpr, sz * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    col = QColor("#475569") if disabled else QColor(color)
+    if kind == "prev":
+        # 左向き三角 (◀) + 左端の基準バー
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([QPointF(11.5, 3.5), QPointF(5.5, 8.0), QPointF(11.5, 12.5)]))
+        p.fillRect(QRectF(3.5, 4.0, 1.5, 8.0), col)
+    elif kind == "next":
+        # 右向き三角 (▶) + 右端の基準バー
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([QPointF(4.5, 3.5), QPointF(10.5, 8.0), QPointF(4.5, 12.5)]))
+        p.fillRect(QRectF(11.0, 4.0, 1.5, 8.0), col)
+    elif kind == "diamond_on":
+        dm = QPolygonF([QPointF(8.0, 2.5), QPointF(13.5, 8.0), QPointF(8.0, 13.5), QPointF(2.5, 8.0)])
+        p.setPen(QPen(col.lighter(135), 1.0))
+        p.setBrush(col)
+        p.drawPolygon(dm)
+    elif kind == "diamond_off":
+        dm = QPolygonF([QPointF(8.0, 3.0), QPointF(13.0, 8.0), QPointF(8.0, 13.0), QPointF(3.0, 8.0)])
+        p.setPen(QPen(col, 1.4))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolygon(dm)
+    elif kind == "clear":
+        p.setPen(QPen(col, 1.6, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPointF(4.5, 4.5), QPointF(11.5, 11.5))
+        p.drawLine(QPointF(11.5, 4.5), QPointF(4.5, 11.5))
+    p.end()
+    return QIcon(pm)
+
+
+def _make_easing_icon(mode: str) -> QIcon:
+    """イージング補間カーブの形が一目で分かるミニグラフアイコンを生成する。"""
+    w, h, dpr = 24, 14, 2
+    pm = QPixmap(w * dpr, h * dpr)
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+
+    r = QRectF(0.5, 0.5, w - 1.0, h - 1.0)
+    p.setPen(QPen(QColor("#334155"), 0.8))
+    p.setBrush(QColor("#0f172a"))
+    p.drawRoundedRect(r, 2.5, 2.5)
+
+    gx0, gy0, gw, gh = 3.0, 2.5, w - 6.0, h - 5.0
+    path = QPainterPath()
+    steps = 16
+    if mode == "step":
+        path.moveTo(gx0, gy0 + gh)
+        path.lineTo(gx0 + gw, gy0 + gh)
+        path.lineTo(gx0 + gw, gy0)
+    else:
+        for i in range(steps + 1):
+            u = i / float(steps)
+            v = kf_mod.ease_scalar(u, mode)
+            pt = QPointF(gx0 + u * gw, gy0 + (1.0 - v) * gh)
+            if i == 0:
+                path.moveTo(pt)
+            else:
+                path.lineTo(pt)
+    p.setPen(QPen(QColor("#38bdf8"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    p.setBrush(Qt.NoBrush)
+    p.drawPath(path)
+
+    # 始点・終点の小さいドット
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#fbbf24"))
+    p.drawEllipse(QPointF(gx0, gy0 + gh), 1.4, 1.4)
+    p.drawEllipse(QPointF(gx0 + gw, gy0), 1.4, 1.4)
+    p.end()
+    return QIcon(pm)
 
 
 class _AxisScrubField(QWidget):
@@ -400,16 +490,23 @@ class ClipInspector(QWidget):
         kf_row.setSpacing(3)
         self._lab_xf_kf = QLabel("KF:")
         self._lab_xf_kf.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
-        self.xf_kf_prev = QPushButton("◀")
-        self.xf_kf_toggle = QPushButton("◇")
-        self.xf_kf_next = QPushButton("▶")
-        self.xf_kf_clear = QPushButton("✕")
-        for b, w_px in ((self.xf_kf_prev, 22), (self.xf_kf_toggle, 26), (self.xf_kf_next, 22), (self.xf_kf_clear, 22)):
-            b.setFixedSize(w_px, 22)
+        self.xf_kf_prev = QPushButton()
+        self.xf_kf_toggle = QPushButton()
+        self.xf_kf_next = QPushButton()
+        self.xf_kf_clear = QPushButton()
+        self.xf_kf_prev.setIcon(_make_kf_icon("prev"))
+        self.xf_kf_toggle.setIcon(_make_kf_icon("diamond_off"))
+        self.xf_kf_next.setIcon(_make_kf_icon("next"))
+        self.xf_kf_clear.setIcon(_make_kf_icon("clear", "#f87171"))
+        for b, w_px in ((self.xf_kf_prev, 24), (self.xf_kf_toggle, 26), (self.xf_kf_next, 24), (self.xf_kf_clear, 24)):
+            b.setFixedSize(w_px, 24)
+            b.setIconSize(QSize(14, 14))
+            b.setStyleSheet(_KF_ICON_BTN_CSS)
         self.xf_kf_easing = QComboBox()
-        self.xf_kf_easing.setFixedHeight(22)
+        self.xf_kf_easing.setFixedHeight(24)
+        self.xf_kf_easing.setIconSize(QSize(24, 14))
         for em in kf_mod.KF_EASINGS:
-            self.xf_kf_easing.addItem(em, em)
+            self.xf_kf_easing.addItem(_make_easing_icon(em), em, em)
         self.xf_kf_count = QLabel("0")
         self.xf_kf_count.setStyleSheet("color: #94a3b8; font-size: 10px;")
         kf_row.addWidget(self._lab_xf_kf)
@@ -461,21 +558,27 @@ class ClipInspector(QWidget):
         tk_row.setSpacing(3)
         self._lab_tk = QLabel("KF:")
         self._lab_tk.setStyleSheet("color: #94a3b8; font-size: 10px; font-weight: 600;")
-        self.tk_prev = QPushButton("◀")
-        self.tk_toggle = QPushButton("◇")
-        self.tk_next = QPushButton("▶")
-        for b, w_px in ((self.tk_prev, 22), (self.tk_toggle, 26), (self.tk_next, 22)):
-            b.setFixedSize(w_px, 22)
+        self.tk_prev = QPushButton()
+        self.tk_toggle = QPushButton()
+        self.tk_next = QPushButton()
+        self.tk_prev.setIcon(_make_kf_icon("prev"))
+        self.tk_toggle.setIcon(_make_kf_icon("diamond_off"))
+        self.tk_next.setIcon(_make_kf_icon("next"))
+        for b, w_px in ((self.tk_prev, 24), (self.tk_toggle, 26), (self.tk_next, 24)):
+            b.setFixedSize(w_px, 24)
+            b.setIconSize(QSize(14, 14))
+            b.setStyleSheet(_KF_ICON_BTN_CSS)
         self.tk_src_spin = QDoubleSpinBox()
         self.tk_src_spin.setRange(0.0, 99999.0)
         self.tk_src_spin.setSingleStep(1.0)
         self.tk_src_spin.setDecimals(1)
         self.tk_src_spin.setSuffix(" f")
-        self.tk_src_spin.setFixedHeight(22)
+        self.tk_src_spin.setFixedHeight(24)
         self.tk_easing = QComboBox()
-        self.tk_easing.setFixedHeight(22)
+        self.tk_easing.setFixedHeight(24)
+        self.tk_easing.setIconSize(QSize(24, 14))
         for em in kf_mod.KF_EASINGS:
-            self.tk_easing.addItem(em, em)
+            self.tk_easing.addItem(_make_easing_icon(em), em, em)
         tk_row.addWidget(self._lab_tk)
         tk_row.addWidget(self.tk_prev)
         tk_row.addWidget(self.tk_toggle)
@@ -547,6 +650,7 @@ class ClipInspector(QWidget):
         self.xfKeyToggled.emit(self._local_frame, vals, em)
 
     def _on_xf_kf_easing(self) -> None:
+        self._update_easing_tooltip(self.xf_kf_easing)
         if self._seg is None:
             return
         em = str(self.xf_kf_easing.currentData() or "linear")
@@ -572,6 +676,7 @@ class ClipInspector(QWidget):
         self.timeKeyToggled.emit(self._local_frame, float(self.tk_src_spin.value()), em)
 
     def _on_tk_edited(self) -> None:
+        self._update_easing_tooltip(self.tk_easing)
         if self._seg is None or not self._seg.time_keys:
             return
         em = str(self.tk_easing.currentData() or "linear")
@@ -617,10 +722,10 @@ class ClipInspector(QWidget):
             self._xf_fields[k].setValue(v)
         cur_xf_kf = next((kf for kf in seg.xf_keys if kf.frame == lf), None)
         on_xf_kf = cur_xf_kf is not None
-        self.xf_kf_toggle.setText("◆" if on_xf_kf else "◇")
+        self.xf_kf_toggle.setIcon(_make_kf_icon("diamond_on", "#fbbf24") if on_xf_kf else _make_kf_icon("diamond_off"))
         self.xf_kf_toggle.setStyleSheet(
-            "QPushButton { background-color: #422006; color: #fbbf24; border: 1px solid #f59e0b; border-radius: 3px; font-weight: 700; }"
-            if on_xf_kf else ""
+            "QPushButton { background-color: #422006; border: 1px solid #f59e0b; border-radius: 4px; padding: 0px; }"
+            if on_xf_kf else _KF_ICON_BTN_CSS
         )
         self.xf_kf_count.setText(f"{len(seg.xf_keys)}")
         self.xf_kf_clear.setEnabled(bool(seg.xf_keys))
@@ -632,6 +737,7 @@ class ClipInspector(QWidget):
             if idx >= 0:
                 self.xf_kf_easing.setCurrentIndex(idx)
             self.xf_kf_easing.blockSignals(False)
+            self._update_easing_tooltip(self.xf_kf_easing)
 
         # Time Remap 値 & キー状態
         raw_len = max(1, seg.end - seg.start + 1)
@@ -639,10 +745,10 @@ class ClipInspector(QWidget):
         cur_src = float(curve[min(lf, len(curve) - 1)])
         cur_tk = next((tk for tk in seg.time_keys if tk.out_frame == lf), None)
         on_tk = cur_tk is not None
-        self.tk_toggle.setText("◆" if on_tk else "◇")
+        self.tk_toggle.setIcon(_make_kf_icon("diamond_on", "#38bdf8") if on_tk else _make_kf_icon("diamond_off"))
         self.tk_toggle.setStyleSheet(
-            "QPushButton { background-color: #0c4a6e; color: #38bdf8; border: 1px solid #0284c7; border-radius: 3px; font-weight: 700; }"
-            if on_tk else ""
+            "QPushButton { background-color: #0c4a6e; border: 1px solid #0284c7; border-radius: 4px; padding: 0px; }"
+            if on_tk else _KF_ICON_BTN_CSS
         )
         self.tk_prev.setEnabled(bool(seg.time_keys))
         self.tk_next.setEnabled(bool(seg.time_keys))
@@ -656,6 +762,7 @@ class ClipInspector(QWidget):
             if idx >= 0:
                 self.tk_easing.setCurrentIndex(idx)
             self.tk_easing.blockSignals(False)
+            self._update_easing_tooltip(self.tk_easing)
         self.time_curve.set_data(seg, lf)
 
     def load_seg(self, seg: sq.Seg | None, *, multi_count: int = 0, multi_frames: int = 0, local_frame: int | None = None) -> None:
@@ -700,6 +807,12 @@ class ClipInspector(QWidget):
         self.clip_end.blockSignals(False)
         self.speed_spin.blockSignals(False)
 
+    @staticmethod
+    def _update_easing_tooltip(cb: QComboBox) -> None:
+        from .i18n import t
+        em = str(cb.currentData() or "linear")
+        cb.setToolTip(t(f"kf.tip_{em}"))
+
     def retranslate_ui(self) -> None:
         from .i18n import t
         self._sec_info.set_title(t("clip.sec_clip"))
@@ -718,10 +831,20 @@ class ClipInspector(QWidget):
         self._lab_speed.setText(t("clip.speed"))
         self.btn_ramp_slow.setText(t("clip.ramp_slow"))
         self.btn_freeze.setText(t("clip.freeze"))
-        # イージング名の翻訳
+        # キーフレーム操作ボタンのツールチップ
+        for b in (self.xf_kf_prev, self.tk_prev):
+            b.setToolTip(t("kf.btn_prev_tip"))
+        for b in (self.xf_kf_toggle, self.tk_toggle):
+            b.setToolTip(t("kf.btn_toggle_tip"))
+        for b in (self.xf_kf_next, self.tk_next):
+            b.setToolTip(t("kf.btn_next_tip"))
+        self.xf_kf_clear.setToolTip(t("kf.btn_clear_tip"))
+        # イージング名の翻訳 + 各項目のツールチップ説明
         for cb in (self.xf_kf_easing, self.tk_easing):
             cb.blockSignals(True)
             for i in range(cb.count()):
                 em = str(cb.itemData(i))
                 cb.setItemText(i, t(f"kf.ease_{em}"))
+                cb.setItemData(i, t(f"kf.tip_{em}"), Qt.ToolTipRole)
             cb.blockSignals(False)
+            self._update_easing_tooltip(cb)

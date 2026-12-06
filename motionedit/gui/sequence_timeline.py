@@ -28,6 +28,7 @@ from PySide6.QtWidgets import QWidget
 
 from ..core import audio as aud
 from ..core import sequence as sq
+from ..core.motion import is_motion_path
 
 M = 12
 RULER_H = 22
@@ -820,7 +821,7 @@ class SequenceTimeline(QWidget):
             raw = bytes(mime.data("application/x-motionedit-media")).decode("utf-8", errors="ignore").strip()
             return [raw] if raw else []
         if mime.hasUrls():
-            return [u.toLocalFile() for u in mime.urls() if u.toLocalFile().lower().endswith(".fbx")]
+            return [u.toLocalFile() for u in mime.urls() if is_motion_path(u.toLocalFile())]
         return []
 
     def _drop_index_at(self, x: float) -> int:

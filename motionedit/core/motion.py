@@ -16,6 +16,11 @@ from .skeleton import Skeleton
 
 TRS_PROPS = ("Lcl Translation", "Lcl Rotation", "Lcl Scaling")
 AXES = "XYZ"
+MOTION_EXTS = (".fbx", ".bvh")
+
+
+def is_motion_path(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in MOTION_EXTS
 _TIMEMODE_FPS = {
     1: 120.0, 2: 100.0, 3: 60.0, 4: 50.0, 5: 48.0, 6: 30.0, 7: 30.0,
     8: 30000 / 1001, 9: 30000 / 1001, 10: 25.0, 11: 24.0, 12: 1000.0,
@@ -102,7 +107,9 @@ def detect_fps(gs: dict, key_times: list[np.ndarray]) -> float:
 
 def load_clip(path: str | os.PathLike) -> MotionClip:
     path = os.fspath(path)
-    fname = os.path.basename(path)
+    if os.path.splitext(path)[1].lower() == ".bvh":
+        from . import bvh
+        return bvh.load_bvh(path)
     doc = fbx_binary.read(path)
     return clip_from_document(doc, path)
 

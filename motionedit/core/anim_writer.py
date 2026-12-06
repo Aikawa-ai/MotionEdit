@@ -33,8 +33,9 @@ def _same_file(a: str, b: str) -> bool:
 
 def check_output_path(dst: str, inputs: list[str], overwrite: bool) -> None:
     dst = os.fspath(dst)
-    if os.path.splitext(dst)[1].lower() != ".fbx":
-        raise OutputPathError(f"出力ファイルの拡張子は .fbx にしてください: {os.path.basename(dst)}")
+    ext = os.path.splitext(dst)[1].lower()
+    if ext not in (".fbx", ".bvh"):
+        raise OutputPathError(f"出力ファイルの拡張子は .fbx または .bvh にしてください: {os.path.basename(dst)}")
     for src in inputs:
         if _same_file(dst, src):
             raise OutputPathError(f"入力ファイルと同じパスには書き出せません: {dst}")
@@ -201,6 +202,15 @@ def save_clip(clip: MotionClip, dst: str, *, overwrite: bool = False, rename_tak
     dst = os.fspath(dst)
     inputs = list(dict.fromkeys(list(clip.input_paths) + [clip.source_path]))
     check_output_path(dst, inputs, overwrite)
+    if os.path.splitext(dst)[1].lower() == ".bvh":
+        from . import bvh
+        bvh.save_bvh(clip, dst, overwrite=overwrite)
+        return []
+    if os.path.splitext(clip.source_path)[1].lower() == ".bvh":
+        raise FbxWriteError(
+            "BVH クリップを基準にした FBX 書き出しはできません。"
+            ".bvh として書き出すか、先頭に FBX クリップを配置してください。"
+        )
     warnings: list[str] = []
     doc = build_document(clip, take_name_for(dst) if rename_takes else None, warnings)
     fbx_binary.write(doc, dst)

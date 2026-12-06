@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+
+from ..core.motion import is_motion_path
 import re
 
 from PySide6.QtCore import QMimeData, QPoint, QRectF, QSize, Qt, Signal
@@ -188,7 +190,7 @@ class _BinList(QListWidget):
 
     def dragEnterEvent(self, ev) -> None:
         if ev.mimeData().hasUrls():
-            if any(u.toLocalFile().lower().endswith(".fbx") for u in ev.mimeData().urls()):
+            if any(is_motion_path(u.toLocalFile()) for u in ev.mimeData().urls()):
                 self._drag_over = True
                 self.viewport().update()
                 ev.acceptProposedAction()
@@ -210,7 +212,7 @@ class _BinList(QListWidget):
         self._drag_over = False
         self.viewport().update()
         if ev.mimeData().hasUrls():
-            fbxs = [u.toLocalFile() for u in ev.mimeData().urls() if u.toLocalFile().lower().endswith(".fbx")]
+            fbxs = [u.toLocalFile() for u in ev.mimeData().urls() if is_motion_path(u.toLocalFile())]
             if fbxs:
                 self.filesDropped.emit(fbxs)
                 ev.acceptProposedAction()

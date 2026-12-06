@@ -24,7 +24,7 @@ from ..core import audio as aud
 from ..core import keyframes as kf_mod
 from ..core import sequence as sq
 from ..core.errors import MotionEditError
-from ..core.motion import MotionClip, load_clip
+from ..core.motion import MotionClip, is_motion_path, load_clip
 from ..core.ops import ALIGN_MODES, check_compatible
 from . import i18n
 from .audio_player import AudioPlayer
@@ -886,7 +886,7 @@ class MainWindow(QMainWindow, GapMixin):
 
     def open_new_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "開く", self._last_dir("lastOpenDir"),
-                                                "FBX / プロジェクト (*.fbx *.meproj);;FBX (*.fbx);;プロジェクト (*.meproj)")
+                                                "モーション / プロジェクト (*.fbx *.bvh *.meproj);;FBX (*.fbx);;BVH (*.bvh);;プロジェクト (*.meproj)")
         if not paths or not self.maybe_save():
             return
         proj = [p for p in paths if p.lower().endswith(".meproj")]
@@ -925,7 +925,7 @@ class MainWindow(QMainWindow, GapMixin):
 
     def open_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "クリップを追加", self._last_dir("lastOpenDir"),
-                                                "FBX (*.fbx)")
+                                                "モーション (*.fbx *.bvh);;FBX (*.fbx);;BVH (*.bvh)")
         if paths:
             self.add_files(paths)
 
@@ -973,7 +973,7 @@ class MainWindow(QMainWindow, GapMixin):
 
     def import_to_bin_dialog(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "メディアビンへ素材を追加", self._last_dir("lastOpenDir"),
-                                                "FBX (*.fbx)")
+                                                "モーション (*.fbx *.bvh);;FBX (*.fbx);;BVH (*.bvh)")
         if paths:
             self.import_to_bin(paths)
 
@@ -1047,6 +1047,9 @@ class MainWindow(QMainWindow, GapMixin):
         soma_ps, non_soma_ps = [], []
         for raw in paths:
             p = os.path.abspath(raw)
+            if os.path.splitext(p)[1].lower() == ".bvh":
+                soma_ps.append(p)
+                continue
             try:
                 clip = self.media.get(p) or load_clip(p)
             except Exception:  # noqa: BLE001
@@ -1126,6 +1129,9 @@ class MainWindow(QMainWindow, GapMixin):
         last_p = None
         for raw in paths:
             p = os.path.abspath(raw)
+            if os.path.splitext(p)[1].lower() == ".bvh":
+                soma_ps.append(p)
+                continue
             try:
                 clip = self._load_media(p, refresh_bin=False)
             except MotionEditError as e:
@@ -2773,12 +2779,14 @@ class MainWindow(QMainWindow, GapMixin):
         inputs_dirs = {os.path.normcase(os.path.dirname(e.path)) for e in self.st.entries}
         if os.path.normcase(start_dir) in inputs_dirs and not self.settings.value("lastExportDir"):
             start_dir = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
-        dst, _ = QFileDialog.getSaveFileName(self, "書き出し", os.path.join(start_dir, base + suffix + ".fbx"),
-                                             "FBX (*.fbx)")
+        is_bvh_src = self.result.source_path.lower().endswith(".bvh")
+        default_ext = ".bvh" if is_bvh_src else ".fbx"
+        filt = "BVH (*.bvh);;FBX (*.fbx)" if is_bvh_src else "FBX (*.fbx);;BVH (*.bvh)"
+        dst, _ = QFileDialog.getSaveFileName(self, "書き出し", os.path.join(start_dir, base + suffix + default_ext), filt)
         if not dst:
             return
-        if not dst.lower().endswith(".fbx"):
-            dst += ".fbx"
+        if os.path.splitext(dst)[1].lower() not in (".fbx", ".bvh"):
+            dst += default_ext
         self.export_to(dst, overwrite=True, allow_placeholder=True)  # 確認はダイアログが済ませている
 
     def export_to(self, dst: str, overwrite: bool = False, allow_placeholder: bool = False) -> ExportWorker | None:
@@ -2929,7 +2937,7 @@ class MainWindow(QMainWindow, GapMixin):
             box.exec()
             if box.clickedButton() is pick:
                 p, _ = QFileDialog.getOpenFileName(self, os.path.basename(rec["path"]), os.path.dirname(path),
-                                                   "FBX (*.fbx)")
+                                                   "モーション (*.fbx *.bvh);;FBX (*.fbx);;BVH (*.bvh)")
                 if p:
                     found[mid] = p
                     continue
@@ -3083,7 +3091,7 @@ class MainWindow(QMainWindow, GapMixin):
             if self.maybe_save():
                 self.open_project(proj[0])
             return
-        paths = [p for p in urls if p.lower().endswith(".fbx")]
+        paths = [p for p in urls if is_motion_path(p)]
         if paths:
             self.handle_dropped_fbx(paths, target="timeline")
         apaths = [p for p in urls if aud.is_audio_path(p)]

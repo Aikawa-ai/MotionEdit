@@ -160,6 +160,7 @@ class SequencePanel(QWidget):
         self.result_btn.setMinimumHeight(28)
         self.result_btn.setToolTip("選択を外して、連結した結果を再生します")
         self.result_btn.clicked.connect(lambda: self.list.setCurrentRow(-1))
+        self.result_btn.setVisible(False)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)

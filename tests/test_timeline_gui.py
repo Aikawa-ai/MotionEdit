@@ -319,14 +319,21 @@ class TestWindowEditing(unittest.TestCase):
         w.open_new([WALK, RIGHT])
         w.seq.list.setCurrentRow(1)
         app().processEvents()
-        self.assertEqual(w.stack.currentIndex(), 1)            # 素材表示
+        self.assertEqual(w.stack.currentIndex(), 0)            # タイムラインは常にシーケンス結果を表示
+        self.assertEqual(w.sel_kind, "seg")
+        self.assertEqual(w._sel_index(), 1)
+        w.show_source(1)
+        app().processEvents()
+        self.assertEqual(w.stack.currentIndex(), 0)            # ソース表示でも下部タイムラインはシーケンス結果のまま
+        self.assertTrue(w.source_monitor.isVisible())
         w._on_range(5, 40)
         w._recompute()
         self.assertEqual((w.spec.segs[1].start, w.spec.segs[1].end), (5, 40))
         w.undo_stack.undo()
         self.assertEqual((w.spec.segs[1].start, w.spec.segs[1].end), (0, 61))
         w.escape()
-        self.assertEqual(w.stack.currentIndex(), 0)            # シーケンス表示に戻る
+        self.assertFalse(w.source_monitor.isVisible())         # Esc でソースモニターを閉じる
+        self.assertEqual(w.stack.currentIndex(), 0)
         w.close()
 
 

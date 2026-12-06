@@ -485,7 +485,7 @@ class MainWindow(QMainWindow, GapMixin):
         self.seq.addRequested.connect(self.open_dialog)
         self.seq.removeRequested.connect(self._remove)
         self.seq.moveRequested.connect(self._move)
-        self.seq.selectionChanged.connect(lambda _r: self._refresh_display())
+        self.seq.selectionChanged.connect(self._on_seq_list_selected)
         self.bones.boneSelected.connect(self.view.set_selected)
         self.view.boneClicked.connect(self._bone_clicked)
         self.joint_combo.currentIndexChanged.connect(self._joint_combo_changed)
@@ -1583,10 +1583,7 @@ class MainWindow(QMainWindow, GapMixin):
             self._refresh_timeline()
 
     def display_clip(self) -> tuple[MotionClip | None, bool]:
-        """表示中のクリップと、それが素材(切り出し前)かどうか。"""
-        r = self.seq.current()
-        if 0 <= r < len(self.st.entries):
-            return self.st.entries[r].clip, True
+        """表示中のクリップと、それが素材(切り出し前)かどうか。タイムラインは常にシーケンス結果を表示する。"""
         return self.result, False
 
     def _refresh_display(self) -> None:
@@ -1969,9 +1966,30 @@ class MainWindow(QMainWindow, GapMixin):
             self._refresh_clip_box()  # ブロックの選択は外れたので「クリップ」欄を無効にする(監査3 #12)
         self._load_joint_ui()
 
+    def _on_seq_list_selected(self, row: int) -> None:
+        if 0 <= row < len(self.spec.segs):
+            self.select_block(row)
+        else:
+            self.sel_uids = []
+            self._timeline_selected("none", -1)
+            self.seq_timeline.set_selection("none", -1)
+
     def show_source(self, k: int) -> None:
-        if 0 <= k < len(self.spec.segs):
-            self.seq.list.setCurrentRow(k)
+        """指定ブロックの元素材をソースモニターに開く(下部タイムラインはシーケンス結果のまま維持)。"""
+        if not (0 <= k < len(self.spec.segs)):
+            return
+        seg = self.spec.segs[k]
+        clip = self.media.get(seg.path)
+        if clip is None:
+            return
+        self._bin_preview_path = seg.path
+        self._ensure_soma_mesh_for(clip)
+        self.source_monitor.set_media(
+            seg.path, clip, seg.start, seg.end,
+            markers=self.bin_markers.get(seg.path, {}),
+        )
+        self.set_source_monitor_visible(True)
+        self._refresh_media_bin()
 
     def escape(self) -> None:
         if self.seq_timeline.dragging:
@@ -1980,16 +1998,17 @@ class MainWindow(QMainWindow, GapMixin):
             self.set_tool("select")
         elif self.source_monitor.isVisible():
             self.close_source_monitor()
-        elif self.seq.current() >= 0:
-            self.seq.list.setCurrentRow(-1)
         else:
+            self.seq.list.blockSignals(True)
+            self.seq.list.setCurrentRow(-1)
+            self.seq.list.blockSignals(False)
             self.sel_uids = []
             self._timeline_selected("none", -1)
             self.seq_timeline.set_selection("none", -1)
 
     # ---------------------------------------------------------------- 再生位置の引き継ぎ
     def _playhead_anchor(self):
-        if self.seq.current() >= 0 or not self.spec.segs or self.result is None:
+        if not self.spec.segs or self.result is None:
             return None
         lay = self.seq_layout if self.seq_layout is not None else sq.layout(self.spec)
         try:
@@ -2327,10 +2346,7 @@ class MainWindow(QMainWindow, GapMixin):
             self._recompute()
 
     def _in_source_view(self, what: str) -> bool:
-        """素材表示中はタイムラインの編集をしない(見えていない選択に効かないように。監査3 #14)。"""
-        if self.seq.current() >= 0:
-            self.statusBar().showMessage(f"{what}は結果の表示で行います(Esc で戻る)", 5000)
-            return True
+        """タイムラインは常にシーケンス結果を表示するため常に編集可能。"""
         return False
 
     def split_at_playhead(self) -> None:
@@ -2532,8 +2548,6 @@ class MainWindow(QMainWindow, GapMixin):
         )
 
     def goto_edit_point(self, d: int) -> None:
-        if self.seq.current() >= 0:
-            return  # 素材表示中は結果の編集点がない(監査3 #14)
         self._flush_recompute()
         lay = self.seq_layout
         if not lay or not lay.n_frames:

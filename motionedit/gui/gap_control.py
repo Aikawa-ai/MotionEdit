@@ -290,14 +290,26 @@ class GapMixin:
         if on:
             self.auto_timer.start()
 
+    def mb_root(self) -> str:
+        saved = getattr(self, "_mb_root_override", None) or self.settings.value("mb/root") or None
+        return mbpaths.mb_root(saved)
+
     def _choose_mb_root(self) -> None:
-        cur = mbpaths.mb_root(self.settings.value("mb/root") or None)
+        cur = self.mb_root()
         d = QFileDialog.getExistingDirectory(self, "MotionBricks のフォルダ", cur)
         if d:
+            self._mb_root_override = d
             self.settings.setValue("mb/root", d)
+            self.settings.sync()
             self.stop_engine()
             if self.mb is not None:
                 self.mb.root = d
+            self._soma_mesh_tried = False
+            err = mbpaths.check_installation(d)
+            if err:
+                self.statusBar().showMessage(f"MotionBricks: {err}", 8000)
+            else:
+                self.statusBar().showMessage(f"MotionBricks の場所を設定しました: {d}", 5000)
 
     def _clear_trt_cache(self) -> None:
         """MotionEdit 側の TensorRT のプランを消す(次の起動で作り直すかコピーし直す)。"""

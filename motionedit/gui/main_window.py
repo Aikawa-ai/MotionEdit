@@ -1922,15 +1922,17 @@ class MainWindow(QMainWindow, GapMixin):
                 pass
 
     def _ensure_soma_mesh_for(self, clip: MotionClip) -> None:
-        if self.view._soma_mesh is not None or self._soma_mesh_tried:
+        has_valid = self.view._soma_mesh is not None and self.view._soma_mesh.bind_rot is not None
+        if has_valid or self._soma_mesh_tried:
             return
         if self.view.display_mode == "bones" or getattr(self, "quiet", False):
             return
-        from ..core.soma import soma_precheck
-        if soma_precheck(clip) is not None:
+        from ..core.soma import SOMA_MODEL_JOINTS
+        bnames = set(clip.skeleton.names)
+        if not all(j in bnames for j in SOMA_MODEL_JOINTS):
             return
         self._try_load_cached_soma_mesh()
-        if self.view._soma_mesh is not None:
+        if self.view._soma_mesh is not None and self.view._soma_mesh.bind_rot is not None:
             return
         self._soma_mesh_tried = True
         root = self.mb_root() if hasattr(self, "mb_root") else None

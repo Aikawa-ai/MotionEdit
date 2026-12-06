@@ -1,6 +1,7 @@
 """SOMA キャラクターメッシュの読み込みとスキニング行列の計算(純 numpy)。"""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,6 +34,7 @@ class SomaMesh:
     indices: np.ndarray             # uint32[T, 3] 三角形インデックス
     joint_ids: np.ndarray           # int16[V, 4] 関節番号(0..76)
     joint_weights: np.ndarray       # float32[V, 4] 正規化済みウェイト
+    bind_rot: np.ndarray | None = None   # float32[77, 3, 3] バインド姿勢のワールド回転 R_bind
 
     @classmethod
     def load(cls, path: str) -> "SomaMesh":
@@ -40,6 +42,7 @@ class SomaMesh:
             J = len(d["names"])
             r2b = (np.asarray(d["rest_to_bind"], dtype=np.float32) if "rest_to_bind" in d.files
                    else np.broadcast_to(np.eye(3, dtype=np.float32), (J, 3, 3)).copy())
+            brot = np.asarray(d["bind_rot"], dtype=np.float32) if "bind_rot" in d.files else None
             return cls(
                 names=tuple(str(n) for n in d["names"]),
                 bind_pos=np.asarray(d["bind_pos"], dtype=np.float32),
@@ -49,6 +52,7 @@ class SomaMesh:
                 indices=np.asarray(d["indices"], dtype=np.uint32),
                 joint_ids=np.asarray(d["joint_ids"], dtype=np.int16),
                 joint_weights=np.asarray(d["joint_weights"], dtype=np.float32),
+                bind_rot=brot,
             )
 
     @property
@@ -85,10 +89,23 @@ def compute_skin_matrices(clip: MotionClip, mesh: SomaMesh, P: np.ndarray, W: np
     Wr = W_rest[idx_arr]                       # [J, 3, 3]
     Wf = W[:, idx_arr]                         # [F, J, 3, 3]
     Pf = P[:, idx_arr]                         # [F, J, 3]
-    # 回転差分: R_skin = W_f @ W_rest^T @ (W_s_rest @ R_bind^T)
-    D = mesh.rest_to_bind.astype(np.float64)   # [J, 3, 3]
-    Wr_D = np.einsum("jki,jkl->jil", Wr, D)    # W_rest^T @ D : [J, 3, 3]
-    R_skin = np.einsum("fjik,jkl->fjil", Wf, Wr_D)
+    # 回転差分:
+    # - SOMA BVH は PreRotation/rest_r が無く W_rest == I で、Wf 自体が USD と同じボーン軸系。
+    #   そのため R_skin = W_f @ R_bind^T で直接スキニングする。
+    # - SOMA FBX は W_rest に FBX の休止回転が入っているため R_skin = W_f @ W_rest^T @ (W_s_rest @ R_bind^T)。
+    eye3 = np.eye(3, dtype=np.float64)
+    is_bvh_native = (
+        mesh.bind_rot is not None
+        and os.path.splitext(clip.source_path)[1].lower() == ".bvh"
+        and float(np.abs(Wr - eye3).max()) < 1e-5
+    )
+    if is_bvh_native:
+        Rb = mesh.bind_rot.astype(np.float64)      # [J, 3, 3]
+        R_skin = np.einsum("fjik,jlk->fjil", Wf, Rb)
+    else:
+        D = mesh.rest_to_bind.astype(np.float64)   # [J, 3, 3]
+        Wr_D = np.einsum("jki,jkl->jil", Wr, D)    # W_rest^T @ D : [J, 3, 3]
+        R_skin = np.einsum("fjik,jkl->fjil", Wf, Wr_D)
     # 並進: t_skin = P_f - R_skin @ bind_pos
     bp = mesh.bind_pos.astype(np.float64)      # [J, 3]
     t_skin = Pf - np.einsum("fjik,jk->fji", R_skin, bp)

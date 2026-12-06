@@ -164,12 +164,21 @@ def soma_mesh_path() -> str:
     return os.path.join(data_dir(), "soma_mesh.npz")
 
 
+def _mesh_cache_valid(path: str) -> bool:
+    import zipfile
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            return "bind_rot.npy" in zf.namelist()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def extract_soma_mesh(root: str, *, force: bool = False, timeout: float = 30.0) -> str:
     """SOMA キャラクターメッシュのキャッシュを用意してパスを返す(MotionBricks フォルダには書かない)。"""
     import subprocess
 
     out = soma_mesh_path()
-    if not force and os.path.isfile(out):
+    if not force and os.path.isfile(out) and _mesh_cache_valid(out):
         return out
     usd = soma_usd_path(root)
     if not os.path.isfile(usd):

@@ -122,6 +122,7 @@ def extract(usd_path: str, out_path: str) -> None:
         tmp,
         names=np.array(names),
         bind_pos=bind_pos,
+        bind_rot=R_bind.astype(np.float32),
         rest_to_bind=rest_to_bind,
         vertices=verts,
         normals=norms,

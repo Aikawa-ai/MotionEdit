@@ -772,6 +772,12 @@ class MainWindow(QMainWindow, GapMixin):
         for tb in self.findChildren(QTabBar):
             tb.setElideMode(Qt.ElideNone)
             tb.setUsesScrollButtons(False)
+        bd = getattr(self, "_batch_dialog", None)
+        if bd is not None:
+            try:
+                bd.retranslate_ui()
+            except RuntimeError:
+                self._batch_dialog = None
         self._refresh_clip_box()
         self.timeline.update()
         self.source_monitor.timeline.update()
@@ -1129,9 +1135,6 @@ class MainWindow(QMainWindow, GapMixin):
         last_p = None
         for raw in paths:
             p = os.path.abspath(raw)
-            if os.path.splitext(p)[1].lower() == ".bvh":
-                soma_ps.append(p)
-                continue
             try:
                 clip = self._load_media(p, refresh_bin=False)
             except MotionEditError as e:
@@ -3143,6 +3146,14 @@ class MainWindow(QMainWindow, GapMixin):
         if self._retarget_worker is not None and self._retarget_worker.isRunning():
             self._retarget_worker.requestInterruption()
             self._retarget_worker.wait(10000)
+        bd = getattr(self, "_batch_dialog", None)
+        if bd is not None:
+            try:
+                bd.force_cancel_and_disconnect()
+                bd.close()
+            except RuntimeError:
+                pass
+            self._batch_dialog = None
         self.stop_engine()
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("windowState", self.saveState())

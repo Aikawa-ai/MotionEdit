@@ -268,9 +268,15 @@ class GapMixin:
 
     def _gap_menu(self) -> None:
         g = self.menuBar().addMenu("生成(&G)")
+        self._menu_gen = g
         self.act["mb_start"] = self._action(g, "生成エンジンを起動", None, self.start_engine)
         self.act["mb_all"] = self._action(g, "すべてのすき間を生成", None, self.generate_all)
         self.act["mb_stop"] = self._action(g, "生成エンジンを停止", None, self.stop_engine)
+        g.addSeparator()
+        a_batch = self._action(g, "一括つなぎモーション生成…", None, self.open_batch_transition_dialog)
+        self.act["mb_batch"] = a_batch
+        if hasattr(self, "_tr_actions"):
+            self._tr_actions.append((a_batch, "act.batch_transition"))
         g.addSeparator()
         a = self._action(g, "編集のたびに自動で生成", None, self._toggle_auto)
         a.setCheckable(True)
@@ -278,6 +284,28 @@ class GapMixin:
         self.act["mb_auto"] = a
         self._action(g, "MotionBricks の場所…", None, self._choose_mb_root)
         self._action(g, "TensorRT のキャッシュを消す…", None, self._clear_trt_cache)
+
+    def open_batch_transition_dialog(self):
+        from .batch_transition_dialog import BatchTransitionDialog
+        dlg = getattr(self, "_batch_dialog", None)
+        if dlg is not None:
+            try:
+                if dlg.isVisible():
+                    dlg.refresh_from_window()
+                    dlg.raise_()
+                    dlg.activateWindow()
+                    return dlg
+                dlg.force_cancel_and_disconnect()
+                dlg.deleteLater()
+            except RuntimeError:
+                pass
+            self._batch_dialog = None
+        dlg = BatchTransitionDialog(self)
+        self._batch_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
 
     def auto_enabled(self) -> bool:
         v = self.settings.value("mb/auto", True)

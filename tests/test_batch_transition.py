@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import tempfile
 import unittest
@@ -204,6 +205,36 @@ def make_soma_clip(
         root_index=hips_i,
         warnings=[],
         input_paths=[ap],
+    )
+
+
+def make_non_soma_clip(path: str, n_frames: int = 20, fps: float = 30.0) -> MotionClip:
+    """RGB MoCap / Mixamo 風の非 SOMA 骨格合成クリップ。"""
+    sk = Skeleton(
+        names=("mixamorig:Hips", "mixamorig:Spine"),
+        kinds=("LimbNode", "LimbNode"),
+        model_ids=(1, 2),
+        parents=np.array([-1, 0], dtype=np.int32),
+        rest_t=np.array([[0.0, 95.0, 0.0], [0.0, 20.0, 0.0]], dtype=np.float64),
+        rest_r=np.zeros((2, 3), dtype=np.float64),
+        rest_s=np.ones((2, 3), dtype=np.float64),
+        rot_order=("XYZ", "XYZ"),
+        pre_q=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
+        post_q=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
+        has_pivot=np.zeros(2, dtype=bool),
+        inherit_type=(1, 1),
+        up_axis=1, up_sign=1, front_axis=2, front_sign=1, coord_axis=0, coord_sign=1,
+        unit_scale=1.0,
+    )
+    t = np.repeat(sk.rest_t[None], n_frames, axis=0)
+    r = np.zeros((n_frames, 2, 3), dtype=np.float64)
+    s = np.ones((n_frames, 2, 3), dtype=np.float64)
+    return MotionClip(
+        skeleton=sk, fps=fps, t=t, r=r, s=s,
+        animated=np.ones((2, 3, 3), dtype=bool),
+        curve_ids=np.zeros((2, 3, 3), dtype=np.int64),
+        extras=[], source_path=os.path.abspath(path), root_index=0,
+        input_paths=[os.path.abspath(path)],
     )
 
 
@@ -473,16 +504,20 @@ class TestPrepareAndFinalize(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bt.prepare_transition(src_clip, dst_clip, cfg, target, None, out_path=os.path.join(out_dir, "o.bvh"))
 
-            # 元が 60fps は拒否
-            src_60 = make_soma_clip(self.ref, src_p, n_frames=16, fps=60.0, unit_scale=1.0, style="bvh")
-            with self.assertRaises(ValueError):
-                bt.prepare_transition(src_60, dst_clip, cfg, target, self.ref, out_path=os.path.join(out_dir, "o.bvh"))
+            # 元が 60fps / 120fps の SOMA BVH でも自動で 30 fps へリサンプリングして準備できる
+            src_120 = make_soma_clip(self.ref, src_p, n_frames=61, fps=120.0, unit_scale=1.0, style="bvh")
+            prep_120 = bt.prepare_transition(
+                src_120, dst_clip, cfg, target, self.ref, out_path=os.path.join(out_dir, "o120.bvh")
+            )
+            self.assertAlmostEqual(prep_120.src_clip.fps, 30.0, places=5)
+            self.assertEqual(prep_120.src_clip.n_frames, 16)
 
-            # 休止姿勢の異なるターゲットは SOMA 非対応で拒否
-            bad_dst = make_soma_clip(self.ref, dst_p, n_frames=16, fps=30.0, unit_scale=1.0, style="bvh")
+            # 休止姿勢の異なる FBX ターゲットは SOMA 非対応で拒否
+            bad_dst_p = os.path.join(td, "bad_dst.fbx")
+            bad_dst = make_soma_clip(self.ref, bad_dst_p, n_frames=16, fps=30.0, unit_scale=1.0, style="fbx")
             bad_dst.skeleton.rest_t[1] += np.array([0.0, 20.0, 0.0])  # 20 cm ずれ
             with self.assertRaises(ValueError):
-                bt.prepare_transition(src_clip, bad_dst, cfg, target, self.ref, out_path=os.path.join(out_dir, "o.bvh"))
+                bt.prepare_transition(src_clip, bad_dst, cfg, bt.BatchTarget(bad_dst_p), self.ref, out_path=os.path.join(out_dir, "o.bvh"))
 
             # 範囲外の exit / entry フレームは拒否
             with self.assertRaises(ValueError):
@@ -878,6 +913,145 @@ class TestRunBatch(unittest.TestCase):
             np.testing.assert_array_equal(src_clip.r, src_r_before)
             np.testing.assert_array_equal(dst_clip.t, dst_t_before)
             np.testing.assert_array_equal(dst_clip.r, dst_r_before)
+
+    def test_auto_retarget_non_soma_fbx_in_run_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            raw_a = os.path.join(td, "raw_idle.fbx")
+            raw_b = os.path.join(td, "raw_walk.fbx")
+            conv_a = os.path.join(td, "raw_idle_SOMA.bvh")
+            conv_b = os.path.join(td, "raw_walk_SOMA.bvh")
+            out_dir = os.path.join(td, "out")
+
+            non_soma_a = make_non_soma_clip(raw_a, n_frames=20)
+            non_soma_b = make_non_soma_clip(raw_b, n_frames=20)
+            soma_a = make_soma_clip(self.ref, conv_a, n_frames=20, vel_xz=(0.0, 0.02))
+            soma_b = make_soma_clip(self.ref, conv_b, n_frames=20, vel_xz=(0.02, 0.04))
+
+            self.assertTrue(bt.needs_soma_retarget(non_soma_a, self.ref))
+            self.assertTrue(bt.needs_soma_retarget(non_soma_b, self.ref))
+            self.assertFalse(bt.needs_soma_retarget(soma_a, self.ref))
+
+            cache = {
+                os.path.abspath(raw_a): non_soma_a,
+                os.path.abspath(raw_b): non_soma_b,
+                os.path.abspath(conv_a): soma_a,
+                os.path.abspath(conv_b): soma_b,
+            }
+            retarget_calls: list[str] = []
+
+            def _mock_retarget(p: str) -> str:
+                retarget_calls.append(os.path.basename(p))
+                return conv_a if os.path.basename(p) == "raw_idle.fbx" else conv_b
+
+            cfg = bt.BatchConfig(
+                src_path=raw_a,
+                targets=(bt.BatchTarget(raw_b, entry_frame=2),),
+                out_dir=out_dir,
+                src_exit_frame=18,
+                gap=20,
+                output_mode="transition_only",
+                output_ext=".bvh",
+                auto_retarget=True,
+            )
+            results = bt.run_batch(cfg, mock_generate, self.ref, media_cache=cache, retarget_fn=_mock_retarget)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0].status, "done", results[0].message)
+            self.assertEqual(retarget_calls, ["raw_idle.fbx", "raw_walk.fbx"])
+            # 出力ファイル名は変換前の元ファイル名ベースを維持すること
+            self.assertEqual(os.path.basename(results[0].out_path), "raw_idle_to_raw_walk.bvh")
+            self.assertTrue(os.path.isfile(results[0].out_path))
+
+            # auto_retarget=False なら非 SOMA FBX は拒否されること
+            cfg_off = dataclasses.replace(cfg, auto_retarget=False)
+            with self.assertRaises(ValueError):
+                bt.run_batch(cfg_off, mock_generate, self.ref, media_cache=cache, retarget_fn=_mock_retarget)
+
+    def test_gui_dialog_async_auto_retarget(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtWidgets import QApplication
+
+        from motionedit.gui import i18n
+        from motionedit.gui.batch_transition_dialog import BatchTransitionDialog
+        from motionedit.gui.main_window import MainWindow
+
+        # 全言語辞書キーの網羅チェック
+        for k, entry in i18n._DICT.items():
+            for lang in i18n.LANGS:
+                self.assertIn(lang, entry, f"missing {lang} for {k}")
+                self.assertTrue(str(entry[lang]).strip(), f"empty {lang} for {k}")
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow()
+        win.quiet = True
+        win.soma_ref = self.ref
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                raw_a = os.path.join(td, "mocap_a.fbx")
+                raw_b = os.path.join(td, "mocap_b.fbx")
+                conv_a = os.path.join(td, "mocap_a_SOMA.bvh")
+                conv_b = os.path.join(td, "mocap_b_SOMA.bvh")
+                out_dir = os.path.join(td, "out")
+
+                non_soma_a = make_non_soma_clip(raw_a, n_frames=16)
+                non_soma_b = make_non_soma_clip(raw_b, n_frames=16)
+                soma_a = make_soma_clip(self.ref, conv_a, n_frames=16)
+                soma_b = make_soma_clip(self.ref, conv_b, n_frames=16)
+                bvh.save_bvh(soma_a, conv_a, overwrite=True)
+                bvh.save_bvh(soma_b, conv_b, overwrite=True)
+                with open(raw_a, "wb") as f:
+                    f.write(b"dummy")
+                with open(raw_b, "wb") as f:
+                    f.write(b"dummy")
+
+                win.media[os.path.abspath(raw_a)] = non_soma_a
+                win.media[os.path.abspath(raw_b)] = non_soma_b
+
+                # 事前に GenStore へキャッシュを入れてエンジン起動なしで完了まで検証
+                cfg_pre = bt.BatchConfig(
+                    src_path=conv_a, targets=(bt.BatchTarget(conv_b),), out_dir=out_dir,
+                    gap=20, output_ext=".bvh",
+                )
+                prep_pre = bt.prepare_transition(
+                    soma_a, soma_b, cfg_pre, bt.BatchTarget(conv_b), self.ref, out_path=os.path.join(out_dir, "x.bvh")
+                )
+                win.gens.put(mock_generate(prep_pre.request))
+
+                dlg = BatchTransitionDialog(win)
+                dlg._retarget_fn = lambda p: conv_a if os.path.basename(p) == "mocap_a.fbx" else conv_b
+                dlg.set_source_path(raw_a)
+                dlg.add_target_paths([raw_b])
+                dlg.out_dir_edit.setText(out_dir)
+                dlg._set_combo_data(dlg.gap_combo, 20)
+                dlg._set_combo_data(dlg.format_combo, ".bvh")
+                dlg.auto_retarget_chk.setChecked(True)
+                dlg.add_to_bin_chk.setChecked(False)
+
+                self.assertTrue(dlg.start_batch())
+                loop = QEventLoop()
+                timer = QTimer()
+                timer.setInterval(20)
+                ticks = {"n": 0}
+
+                def _poll() -> None:
+                    ticks["n"] += 1
+                    if not dlg._running or ticks["n"] > 200:
+                        timer.stop()
+                        loop.quit()
+
+                timer.timeout.connect(_poll)
+                timer.start()
+                loop.exec()
+
+                self.assertFalse(dlg._running)
+                self.assertEqual(dlg._ok_count, 1)
+                self.assertEqual(dlg._err_count, 0)
+                self.assertTrue(os.path.isfile(os.path.join(out_dir, "mocap_a_to_mocap_b.bvh")))
+                dlg.close()
+        finally:
+            win.audio_player.stop()
+            win.undo_stack.setClean()
+            win.close()
 
 
 if __name__ == "__main__":

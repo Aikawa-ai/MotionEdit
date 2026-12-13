@@ -101,6 +101,19 @@ def soma_precheck(clip: MotionClip) -> str | None:
     return None
 
 
+def _is_native_soma_bvh(clip: MotionClip, ref: SomaRef) -> bool:
+    """SOMA 77 関節構造を持ち、休止回転が単位行列の BVH クリップかを判定する。"""
+    if os.path.splitext(clip.source_path)[1].lower() != ".bvh":
+        return False
+    sk = clip.skeleton
+    im = sk.index_map()
+    if any(n not in im or sk.kinds[im[n]] != "LimbNode" for n in ref.names):
+        return False
+    idx = np.array([im[n] for n in ref.names], dtype=np.int64)
+    Wr = _rest_world_rot(sk)[idx]
+    return float(np.abs(Wr - np.eye(3, dtype=np.float64)).max()) < 1e-5
+
+
 def soma_check(clip: MotionClip, ref: SomaRef) -> str | None:
     """基準骨格との照合まで含む検査。"""
     msg = soma_precheck(clip)
@@ -120,11 +133,12 @@ def soma_check(clip: MotionClip, ref: SomaRef) -> str | None:
         elif pi < 0 or sk.names[pi] != ref.names[p]:
             return "SOMA 骨格と関節・親子が一致しません"
     m = _map(clip, ref)
-    Pf = rest_fk(sk)[m.idx] * m.sigma
-    Pr, _ = ref.world()
-    err = float(np.abs(Pf - Pr).max()) if len(Pf) else 0.0
-    if err > REST_TOL_M:
-        return f"休止姿勢が SOMA の基準姿勢と違います(最大 {err * 1000:.1f} mm)"
+    if not _is_native_soma_bvh(clip, ref):
+        Pf = rest_fk(sk)[m.idx] * m.sigma
+        Pr, _ = ref.world()
+        err = float(np.abs(Pf - Pr).max()) if len(Pf) else 0.0
+        if err > REST_TOL_M:
+            return f"休止姿勢が SOMA の基準姿勢と違います(最大 {err * 1000:.1f} mm)"
     if np.abs(clip.s[:, m.idx] - 1.0).max(initial=0.0) > SCALE_TOL:
         return "スケールのあるボーンは扱えません"
     root = im["Hips"]
@@ -167,8 +181,13 @@ def _map(clip: MotionClip, ref: SomaRef) -> _SomaMap:
     im = sk.index_map()
     idx = np.array([im[n] for n in ref.names], dtype=np.int64)
     Wr = _rest_world_rot(sk)
-    _, Ws = ref.world()
-    O = np.einsum("jba,jbc->jac", Wr[idx], Ws)
+    if (os.path.splitext(clip.source_path)[1].lower() == ".bvh"
+            and float(np.abs(Wr[idx] - np.eye(3, dtype=np.float64)).max()) < 1e-5):
+        # SOMA BVH は PreRotation/rest_r が無く、各フレームの回転自体が USD と同じボーン軸系
+        O = np.broadcast_to(np.eye(3, dtype=np.float64), (len(idx), 3, 3)).copy()
+    else:
+        _, Ws = ref.world()
+        O = np.einsum("jba,jbc->jac", Wr[idx], Ws)
     m = _SomaMap(idx, O, float(sk.unit_scale) / 100.0)
     if len(_MAPS) > 64:
         _MAPS.clear()

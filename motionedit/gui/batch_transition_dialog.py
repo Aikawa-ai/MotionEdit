@@ -5,10 +5,11 @@ MainWindow の MbClient と GenStore を共有し、UI をブロックせずに
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QRectF, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -45,11 +46,41 @@ from . import i18n
 # 状態バッジの配色 (背景, 枠線/アクセント, 文字色)
 _ROW_STATUS_STYLE: dict[str, tuple[str, str, str]] = {
     "waiting": ("#22262f", "#3b4252", "#9aa3b2"),
+    "converting": ("#2b1e3b", "#a855f7", "#d8b4fe"),
     "generating": ("#172554", "#3b82f6", "#93c5fd"),
     "done": ("#122b23", "#14b8a6", "#5eead4"),
     "error": ("#3b1c22", "#ef4444", "#fca5a5"),
     "cancelled": ("#2b2113", "#d97706", "#fcd34d"),
 }
+
+
+class _SingleRetargetThread(QThread):
+    """非 SOMA FBX を 1 件ずつ非同期で SOMA 骨格 FBX へ変換するワーカースレッド。"""
+
+    converted = Signal(int, str, str)   # token, orig_path, soma_path
+    failed = Signal(int, str, str)      # token, orig_path, error_msg
+
+    def __init__(self, token: int, src_path: str, mb_root: str | None, retarget_fn=None, parent=None):
+        super().__init__(parent)
+        self._token = int(token)
+        self._src_path = src_path
+        self._mb_root = mb_root
+        self._retarget_fn = retarget_fn
+
+    def run(self) -> None:
+        if self.isInterruptionRequested():
+            return
+        try:
+            if self._retarget_fn is not None:
+                dst = self._retarget_fn(self._src_path)
+            else:
+                from ..mb.retarget import retarget_fbx_to_soma
+                dst = retarget_fbx_to_soma(self._src_path, root=self._mb_root)
+            if not self.isInterruptionRequested():
+                self.converted.emit(self._token, self._src_path, dst)
+        except Exception as exc:  # noqa: BLE001
+            if not self.isInterruptionRequested():
+                self.failed.emit(self._token, self._src_path, str(exc))
 
 _DIALOG_QSS = """
 QDialog#batchTransitionDialog {
@@ -346,7 +377,12 @@ class BatchTransitionDialog(QDialog):
         # 状態
         self._src_path: str = ""
         self._src_clip: MotionClip | None = None
+        self._active_src_clip: MotionClip | None = None
         self._local_clips: dict[str, MotionClip] = {}
+        self._retarget_cache: dict[str, str] = {}
+        self._retarget_thread: _SingleRetargetThread | None = None
+        self._retiring_threads: list[_SingleRetargetThread] = []
+        self._retarget_fn = None        # テスト用フック (callable(path) -> soma_path)
         self._rows: list[_TargetRowData] = []
         self._running: bool = False
         self._cancelled: bool = False
@@ -646,10 +682,18 @@ class BatchTransitionDialog(QDialog):
         out_row.addWidget(self.open_folder_btn)
         lc.addLayout(out_row)
 
-        # 行 4: メディアビンへ追加
+        # 行 4: メディアビンへ追加 + 非 SOMA 自動変換
+        opt_row = QHBoxLayout()
+        opt_row.setContentsMargins(0, 0, 0, 0)
+        opt_row.setSpacing(18)
         self.add_to_bin_chk = QCheckBox()
         self.add_to_bin_chk.setChecked(True)
-        lc.addWidget(self.add_to_bin_chk)
+        self.auto_retarget_chk = QCheckBox()
+        self.auto_retarget_chk.setChecked(True)
+        opt_row.addWidget(self.add_to_bin_chk)
+        opt_row.addWidget(self.auto_retarget_chk)
+        opt_row.addStretch(1)
+        lc.addLayout(opt_row)
         root.addWidget(card_c)
 
         # ---- フッター: 進捗 + ステータス + ボタン
@@ -763,6 +807,7 @@ class BatchTransitionDialog(QDialog):
         self.pattern_edit.setText(pat)
         self.overwrite_chk.setChecked(_bool("batch_transition/overwrite", False))
         self.add_to_bin_chk.setChecked(_bool("batch_transition/add_to_bin", True))
+        self.auto_retarget_chk.setChecked(_bool("batch_transition/auto_retarget", True))
         out_dir = str(s.value("batch_transition/out_dir", "") or "")
         if out_dir:
             self.out_dir_edit.setText(out_dir)
@@ -781,6 +826,7 @@ class BatchTransitionDialog(QDialog):
         s.setValue("batch_transition/pattern", self.pattern_edit.text().strip() or "{src}_to_{dst}")
         s.setValue("batch_transition/overwrite", bool(self.overwrite_chk.isChecked()))
         s.setValue("batch_transition/add_to_bin", bool(self.add_to_bin_chk.isChecked()))
+        s.setValue("batch_transition/auto_retarget", bool(self.auto_retarget_chk.isChecked()))
         if self.out_dir_edit.text().strip():
             s.setValue("batch_transition/out_dir", self.out_dir_edit.text().strip())
 
@@ -859,6 +905,7 @@ class BatchTransitionDialog(QDialog):
         self.out_browse_btn.setText(t("batch.browse"))
         self.open_folder_btn.setText(t("batch.open_folder"))
         self.add_to_bin_chk.setText(t("batch.add_to_bin"))
+        self.auto_retarget_chk.setText(t("batch.auto_retarget"))
 
         self.start_btn.setText(t("batch.btn_start"))
         self.cancel_btn.setText(t("batch.btn_cancel"))
@@ -1209,6 +1256,7 @@ class BatchTransitionDialog(QDialog):
             root_bone=root_bone,
             easing=easing,
             hip_height=hip_height,
+            auto_retarget=bool(self.auto_retarget_chk.isChecked()),
         )
 
     def _refresh_output_previews(self) -> None:
@@ -1276,6 +1324,8 @@ class BatchTransitionDialog(QDialog):
             txt = t("batch.st_done_metric", mm=info.mm, deg=info.deg)
         elif st == "done":
             txt = t("batch.st_done")
+        elif st == "converting":
+            txt = t("batch.st_converting")
         elif st == "generating":
             txt = t("batch.st_generating")
         elif st == "error":
@@ -1310,6 +1360,7 @@ class BatchTransitionDialog(QDialog):
             self.out_dir_edit,
             self.out_browse_btn,
             self.add_to_bin_chk,
+            self.auto_retarget_chk,
         ):
             w.setEnabled(not running)
 
@@ -1436,6 +1487,34 @@ class BatchTransitionDialog(QDialog):
 
         self._connect_mb()
 
+        # 開始モーション (A) が非 SOMA FBX なら先に自動リターゲット
+        self._active_src_clip = self._src_clip
+        if cfg.auto_retarget and bt.needs_soma_retarget(self._src_clip, self._win.soma_ref):
+            nk = _norm_key(self._src_path)
+            cached_soma = self._retarget_cache.get(nk)
+            if cached_soma and os.path.isfile(cached_soma):
+                try:
+                    self._apply_retargeted_source(cached_soma)
+                except Exception as exc:  # noqa: BLE001
+                    self._finish_src_retarget_error(str(exc))
+                    return False
+            else:
+                self.status_lbl.setText(
+                    i18n.t("batch.status_retargeting_src", name=os.path.basename(self._src_path))
+                )
+                self._launch_retarget(
+                    self._run_token,
+                    self._src_path,
+                    self._on_retarget_src_ok,
+                    self._on_retarget_src_err,
+                )
+                return True
+
+        return self._continue_after_src_ready()
+
+    def _continue_after_src_ready(self) -> bool:
+        if not self._running or self._cancelled:
+            return False
         # 基準骨格が未取得なら先にエンジンを起動して取得する
         if self._win.soma_ref is None:
             if not self._ensure_engine_started():
@@ -1445,6 +1524,74 @@ class BatchTransitionDialog(QDialog):
         tok = self._run_token
         QTimer.singleShot(0, lambda t=tok: self._process_next(t))
         return True
+
+    def _launch_retarget(self, token: int, src_path: str, on_ok, on_err) -> None:
+        self._stop_retarget_thread()
+        th = _SingleRetargetThread(token, src_path, self._mb_root(), retarget_fn=self._retarget_fn, parent=self)
+        th.converted.connect(on_ok)
+        th.failed.connect(on_err)
+        th.finished.connect(lambda t=th: self._cleanup_retarget_thread(t))
+        self._retarget_thread = th
+        th.start()
+
+    def _stop_retarget_thread(self) -> None:
+        th = self._retarget_thread
+        self._retarget_thread = None
+        if th is None:
+            return
+        th.requestInterruption()
+        if th.isRunning():
+            self._retiring_threads.append(th)
+
+    def _cleanup_retarget_thread(self, th: _SingleRetargetThread) -> None:
+        if self._retarget_thread is th:
+            self._retarget_thread = None
+        if th in self._retiring_threads:
+            self._retiring_threads.remove(th)
+
+    @staticmethod
+    def _remap_frame(frame: int, old_n: int, new_n: int) -> int:
+        if old_n <= 1 or new_n <= 1:
+            return 0
+        if old_n == new_n:
+            return max(0, min(new_n - 1, int(frame)))
+        ratio = max(0.0, min(1.0, float(frame) / float(old_n - 1)))
+        return int(round(ratio * (new_n - 1)))
+
+    def _apply_retargeted_source(self, soma_path: str) -> None:
+        conv_clip = self._load_clip(soma_path)
+        self._active_src_clip = conv_clip
+        if self._active_cfg is not None and self._src_clip is not None:
+            old_exit = self._active_cfg.src_exit_frame
+            if old_exit is not None:
+                new_exit = self._remap_frame(old_exit, self._src_clip.n_frames, conv_clip.n_frames)
+                self._active_cfg = dataclasses.replace(self._active_cfg, src_exit_frame=new_exit)
+
+    def _finish_src_retarget_error(self, err: str) -> None:
+        for r in range(len(self._rows)):
+            self.set_row_status(r, "error", tooltip=err)
+        self._err_count = self._total_count
+        self._done_count = self._total_count
+        self.progress_bar.setValue(self._done_count)
+        self.progress_bar.setFormat(f"{self._done_count} / {self._total_count} (%p%)")
+        self._finish_batch(cancelled=False)
+        self._show_warn(err)
+
+    def _on_retarget_src_ok(self, token: int, orig_path: str, soma_path: str) -> None:
+        if token != self._run_token or not self._running or self._cancelled:
+            return
+        self._retarget_cache[_norm_key(orig_path)] = soma_path
+        try:
+            self._apply_retargeted_source(soma_path)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_src_retarget_error(str(exc))
+            return
+        self._continue_after_src_ready()
+
+    def _on_retarget_src_err(self, token: int, _orig_path: str, err: str) -> None:
+        if token != self._run_token or not self._running or self._cancelled:
+            return
+        self._finish_src_retarget_error(err)
 
     def _ensure_engine_started(self) -> bool:
         """エンジンが停止中なら起動し、ready + soma_ref 到着を待つ。"""
@@ -1500,9 +1647,94 @@ class BatchTransitionDialog(QDialog):
             if it_out is not None:
                 it_out.setText(os.path.basename(out_path))
                 it_out.setToolTip(out_path)
-            dst_clip = self._load_clip(target.path)
+            dst_raw = self._load_clip(target.path)
+        except Exception as exc:  # noqa: BLE001
+            self._record_row_error(row, str(exc))
+            tok = self._run_token
+            QTimer.singleShot(0, lambda t=tok: self._process_next(t))
+            return
+
+        # ターゲットが非 SOMA FBX かつ自動変換有効なら非同期で SOMA 変換してから進める
+        if cfg.auto_retarget and bt.needs_soma_retarget(dst_raw, self._win.soma_ref):
+            nk = _norm_key(target.path)
+            cached_soma = self._retarget_cache.get(nk)
+            if cached_soma and os.path.isfile(cached_soma):
+                try:
+                    dst_conv = self._load_clip(cached_soma)
+                    eff_target = dataclasses.replace(
+                        target,
+                        entry_frame=self._remap_frame(target.entry_frame, dst_raw.n_frames, dst_conv.n_frames),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._record_row_error(row, str(exc))
+                    tok = self._run_token
+                    QTimer.singleShot(0, lambda t=tok: self._process_next(t))
+                    return
+                self._prepare_and_dispatch_row(row, eff_target, dst_conv, out_path)
+                return
+
+            self.set_row_status(row, "converting")
+            self.status_lbl.setText(
+                i18n.t("batch.status_retargeting", cur=self._done_count + 1, total=self._total_count, name=fname)
+            )
+            self._pending_retarget_ctx = (row, target, dst_raw.n_frames, out_path)
+            self._launch_retarget(
+                self._run_token,
+                target.path,
+                self._on_retarget_target_ok,
+                self._on_retarget_target_err,
+            )
+            return
+
+        self._prepare_and_dispatch_row(row, target, dst_raw, out_path)
+
+    def _on_retarget_target_ok(self, token: int, orig_path: str, soma_path: str) -> None:
+        if token != self._run_token or not self._running or self._cancelled:
+            return
+        ctx = getattr(self, "_pending_retarget_ctx", None)
+        self._pending_retarget_ctx = None
+        if ctx is None:
+            return
+        row, target, raw_n, out_path = ctx
+        self._retarget_cache[_norm_key(orig_path)] = soma_path
+        try:
+            dst_conv = self._load_clip(soma_path)
+            eff_target = dataclasses.replace(
+                target,
+                entry_frame=self._remap_frame(target.entry_frame, raw_n, dst_conv.n_frames),
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._record_row_error(row, str(exc))
+            tok = self._run_token
+            QTimer.singleShot(0, lambda t=tok: self._process_next(t))
+            return
+        self.set_row_status(row, "generating")
+        self.status_lbl.setText(
+            i18n.t("batch.status_running", cur=self._done_count + 1, total=self._total_count,
+                   name=os.path.basename(target.path))
+        )
+        self._prepare_and_dispatch_row(row, eff_target, dst_conv, out_path)
+
+    def _on_retarget_target_err(self, token: int, _orig_path: str, err: str) -> None:
+        if token != self._run_token or not self._running or self._cancelled:
+            return
+        ctx = getattr(self, "_pending_retarget_ctx", None)
+        self._pending_retarget_ctx = None
+        if ctx is None:
+            return
+        row = ctx[0]
+        self._record_row_error(row, err)
+        tok = self._run_token
+        QTimer.singleShot(0, lambda t=tok: self._process_next(t))
+
+    def _prepare_and_dispatch_row(self, row: int, target: bt.BatchTarget, dst_clip: MotionClip, out_path: str) -> None:
+        cfg = self._active_cfg
+        src_clip = self._active_src_clip or self._src_clip
+        if cfg is None or src_clip is None:
+            return
+        try:
             prep = bt.prepare_transition(
-                self._src_clip,
+                src_clip,
                 dst_clip,
                 cfg,
                 target,
@@ -1735,6 +1967,8 @@ class BatchTransitionDialog(QDialog):
             return
         self._run_token += 1
         self._cancelled = True
+        self._stop_retarget_thread()
+        self._pending_retarget_ctx = None
         self.status_lbl.setText(i18n.t("batch.status_cancelling"))
         self.cancel_btn.setEnabled(False)
         # エンジン待機中または推論中のアイテムは即座に安全なキャンセルへ遷移
@@ -1745,6 +1979,8 @@ class BatchTransitionDialog(QDialog):
 
     def force_cancel_and_disconnect(self) -> None:
         self._run_token += 1
+        self._stop_retarget_thread()
+        self._pending_retarget_ctx = None
         if self._running:
             self._cancelled = True
             self._inflight_req_id = None

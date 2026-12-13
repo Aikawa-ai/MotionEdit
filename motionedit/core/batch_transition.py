@@ -63,6 +63,7 @@ class BatchConfig:
     root_bone: str | None = None
     easing: str = "smoothstep"
     hip_height: bool = True
+    auto_retarget: bool = True
 
 
 @dataclass
@@ -284,6 +285,30 @@ def endpoint_error(poses: np.ndarray, req: GapRequest, soma_ref: SomaRef) -> tup
     return dpos_m * 1000.0, dang_deg
 
 
+def needs_soma_retarget(clip: MotionClip, soma_ref: SomaRef | None = None) -> bool:
+    """FBX クリップが非 SOMA 骨格のため MotionBricks による SOMA リターゲットを必要とするか判定する。
+
+    FPS の違いだけ(骨格自体は SOMA 互換)の場合は False を返す(リサンプリングのみで対応可能)。
+    """
+    if os.path.splitext(clip.source_path)[1].lower() != ".fbx":
+        return False
+    probe = clip
+    if abs(float(clip.fps) - soma.SOMA_FPS) > 1e-6:
+        probe = dataclasses.replace(clip, fps=soma.SOMA_FPS)
+    if soma_ref is not None:
+        return soma.soma_check(probe, soma_ref) is not None
+    return soma.soma_precheck(probe) is not None
+
+
+def _ensure_soma_fps(clip: MotionClip) -> tuple[MotionClip, list[str]]:
+    """生成モデルに合わせて 30 fps 以外のクリップを自動リサンプリングする。"""
+    if abs(float(clip.fps) - soma.SOMA_FPS) <= 1e-6:
+        return clip, []
+    old_f, old_n = clip.fps, clip.n_frames
+    out = ops.resample_clip_fps(clip, soma.SOMA_FPS)
+    return out, [f"FPS を生成用 30 fps へ自動変換しました ({old_f:g} → {soma.SOMA_FPS:g} fps, {old_n} → {out.n_frames} f)"]
+
+
 def prepare_transition(
     src_clip: MotionClip,
     dst_clip: MotionClip,
@@ -324,8 +349,10 @@ def prepare_transition(
         )
 
     src_cut = ops.cut(src_clip, 0, exit_f)
+    src_cut, src_fps_notes = _ensure_soma_fps(src_cut)
     dst_cut = ops.cut(dst_clip, entry_f, dst_clip.n_frames - 1)
     dst_matched, conv_notes = ops.match_clip_to(dst_cut, src_cut)
+    conv_notes = list(src_fps_notes) + list(conv_notes)
 
     err_src = soma.soma_check(src_cut, soma_ref)
     if err_src:
@@ -553,23 +580,55 @@ def run_batch(
     on_progress: Callable[[int, int, BatchItemResult], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
     mb_root: str | None = None,
+    retarget_fn: Callable[[str], str] | None = None,
 ) -> list[BatchItemResult]:
     """1対N 一括つなぎ生成を同期実行する(CLI・単体テスト向け)。
 
     個々のターゲットのエラーは他のターゲットを中断せず status='error' として記録し続行する。
+    cfg.auto_retarget が True の場合、非 SOMA 骨格の FBX は自動で SOMA 変換してから生成する。
     """
     validate_config(cfg, mb_root=mb_root)
     if soma_ref is None:
         raise ValueError(sq.NO_REF_REASON)
 
+    def _do_retarget(raw_path: str) -> str:
+        if retarget_fn is not None:
+            return retarget_fn(raw_path)
+        from ..mb.retarget import retarget_fbx_to_soma
+        return retarget_fbx_to_soma(raw_path, root=mb_root)
+
     local_cache: dict[str, MotionClip] = {}
-    src_clip = _lookup_clip(cfg.src_path, media_cache, local_cache)
-    exit_f = src_clip.n_frames - 1 if cfg.src_exit_frame is None else int(cfg.src_exit_frame)
+    retarget_cache: dict[str, MotionClip] = {}
+
+    def _load_or_retarget(raw_path: str) -> MotionClip:
+        nk = _norm_path(raw_path)
+        if nk in retarget_cache:
+            return retarget_cache[nk]
+        clip = _lookup_clip(raw_path, media_cache, local_cache)
+        if cfg.auto_retarget and needs_soma_retarget(clip, soma_ref):
+            converted_path = _do_retarget(raw_path)
+            clip = _lookup_clip(converted_path, media_cache, local_cache)
+            retarget_cache[nk] = clip
+        return clip
+
+    src_raw = _lookup_clip(cfg.src_path, media_cache, local_cache)
+    src_raw_n = src_raw.n_frames
+    src_clip = _load_or_retarget(cfg.src_path)
+    if cfg.src_exit_frame is None:
+        exit_f = src_clip.n_frames - 1
+    elif src_clip is not src_raw and src_raw_n > 1 and src_clip.n_frames != src_raw_n:
+        # リターゲットでフレーム数(FPS等)が変わった場合は相対位置を保つ
+        ratio = max(0.0, min(1.0, float(cfg.src_exit_frame) / float(src_raw_n - 1)))
+        exit_f = int(round(ratio * (src_clip.n_frames - 1)))
+    else:
+        exit_f = int(cfg.src_exit_frame)
     if not (0 <= exit_f <= src_clip.n_frames - 1):
         raise ValueError(
             f"元モーション(A)の終了フレーム {exit_f} は範囲外です(0〜{src_clip.n_frames - 1})"
         )
-    src_err = soma.soma_check(ops.cut(src_clip, 0, exit_f), soma_ref)
+    eff_cfg = dataclasses.replace(cfg, src_exit_frame=exit_f)
+    src_cut, _ = _ensure_soma_fps(ops.cut(src_clip, 0, exit_f))
+    src_err = soma.soma_check(src_cut, soma_ref)
     if src_err:
         raise ValueError(f"元モーション(A)は SOMA 骨格ではありません: {src_err}")
 
@@ -589,9 +648,14 @@ def run_batch(
 
         out_path = ""
         try:
-            out_path = resolve_output_path(cfg, target, used_paths)
-            dst_clip = _lookup_clip(target.path, media_cache, local_cache)
-            prep = prepare_transition(src_clip, dst_clip, cfg, target, soma_ref, out_path=out_path)
+            out_path = resolve_output_path(eff_cfg, target, used_paths)
+            dst_raw = _lookup_clip(target.path, media_cache, local_cache)
+            dst_clip = _load_or_retarget(target.path)
+            eff_target = target
+            if dst_clip is not dst_raw and dst_raw.n_frames > 1 and dst_clip.n_frames != dst_raw.n_frames:
+                ratio = max(0.0, min(1.0, float(target.entry_frame) / float(dst_raw.n_frames - 1)))
+                eff_target = dataclasses.replace(target, entry_frame=int(round(ratio * (dst_clip.n_frames - 1))))
+            prep = prepare_transition(src_clip, dst_clip, eff_cfg, eff_target, soma_ref, out_path=out_path)
 
             gen_res = gens.find(prep.request) if gens is not None else None
             if gen_res is None:

@@ -265,6 +265,7 @@ _DICT: dict[str, dict[str, str]] = {
     },
 
     "batch.st_waiting": {"ja": "待機中", "en": "Waiting", "zh": "等待中"},
+    "batch.st_converting": {"ja": "SOMA 変換中…", "en": "Converting…", "zh": "转换中…"},
     "batch.st_generating": {"ja": "生成中…", "en": "Generating…", "zh": "生成中…"},
     "batch.st_done": {"ja": "完了", "en": "Done", "zh": "完成"},
     "batch.st_done_metric": {"ja": "完了 ({mm:.1f}mm / {deg:.1f}°)", "en": "Done ({mm:.1f}mm / {deg:.1f}°)", "zh": "完成 ({mm:.1f}mm / {deg:.1f}°)"},
@@ -289,6 +290,9 @@ _DICT: dict[str, dict[str, str]] = {
     "batch.out_dir_placeholder": {"ja": "書き出し先フォルダを選択…", "en": "Select output folder…", "zh": "选择输出文件夹…"},
     "batch.open_folder": {"ja": "フォルダを開く", "en": "Open Folder", "zh": "打开文件夹"},
     "batch.add_to_bin": {"ja": "完了後にメディアビンへ追加", "en": "Add generated clips to Media Bin", "zh": "完成后添加到媒体箱"},
+    "batch.auto_retarget": {"ja": "非 SOMA FBX を自動で SOMA 骨格に変換", "en": "Auto-convert non-SOMA FBX to SOMA", "zh": "自动将非 SOMA FBX 转换为 SOMA 骨骼"},
+    "batch.status_retargeting_src": {"ja": "開始モーション (A) を SOMA 骨格へ自動変換中: {name}", "en": "Auto-converting source (A) to SOMA: {name}", "zh": "正在将起始动作 (A) 自动转换为 SOMA: {name}"},
+    "batch.status_retargeting": {"ja": "SOMA 骨格へ自動変換中 ({cur}/{total}): {name}", "en": "Auto-converting to SOMA ({cur}/{total}): {name}", "zh": "正在自动转换为 SOMA ({cur}/{total}): {name}"},
 
     "batch.btn_start": {"ja": "一括生成を開始", "en": "Start Batch Generation", "zh": "开始批量生成"},
     "batch.btn_cancel": {"ja": "中止", "en": "Cancel", "zh": "中止"},
